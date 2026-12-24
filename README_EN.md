@@ -219,25 +219,7 @@ Beyond that, the code is complete: no features removed, no backdoors, open to re
 
 ## Changelog
 
-### 2026-12-24: anti-spam platform checks, preset word groups, reaction sync
-
-- Three anti-spam platforms (LOLS, GKY, Combot CAS with optional key) with a four-level `/antispam` strength panel; flagged users are silently banned with one slider-verified appeal reviewed by admin buttons, and approvals are whitelisted. Query cache and appeals live in D1 (`BOT_DB`, optional binding, KV fallback), with quota optimizations: new users only, long-lived cache, reactions skip the dedup write.
-- Fresh deployments seed a default blocked-word list (28 words) with a one-time notice; the panel toggles 7 preset word groups.
-- Two-way reaction sync; `/help` and the menu gain `/antispam`, and `/stats` gains an anti-spam line.
-
-### 2026-12-20: silent ban and ban details; auto-ban configuration removed
-
-- Removed the whole auto-ban command set (`/autoban_set`, `/autoban_reset`, `/autoban_on`, `/autoban_off`): with keyword filtering on, a blocked-word hit permanently bans; with it off, nothing is checked.
-- Added silent ban (`/silent_ban_on`, `/silent_ban_off`); every ban records time, reason and original message, and `/banned` pages the list or shows details by ID/username.
-- A nonexistent command in the admin group gets one uniform reply pointing to the menu and `/help`; regular users only have `/start`.
-
-### 2026-12-10: topic rebuild loop (major bug)
-
-**Symptom**: every message from a user created a new topic in the admin group — six or seven same-named topics within a minute, with rebuild notices flooding General.
-
-**Cause**: the check for "was this message silently delivered to General instead of the topic" was too strict — `copyMessage` sometimes returns no topic ID, `Number(undefined)` is `NaN`, and `NaN` never equals any topic ID, so every message was misread as "topic lost" and triggered a rebuild.
-
-**Fix**: only treat it as a misdelivery when the returned topic ID is present AND different from the requested one; a missing topic ID now counts as success. Plus a 60-second rebuild throttle, so a genuinely deleted topic is rebuilt only once instead of once per message.
+See [CHANGELOG.md](CHANGELOG.md) .
 
 ## Security notes
 
