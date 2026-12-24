@@ -10,8 +10,10 @@
  *   CAS_API_KEY     Secret（可选）：Combot CAS 反广告平台密钥，
  *                   在 combot.org 设置 → 开发者里获取；不填则
  *                   只用免密钥的 LOLS + 神膠 GKY 托底。
- *   BOT_DB          D1 绑定名称（可选）：存反广告查询缓存与
- *                   解封申请记录；不绑则自动退回 KV 存储。
+ *   BOT_DB          D1 绑定名称（可选）：存聊天热数据（去重、
+ *                   消息对应关系、用户资料/状态、刷屏与验证
+ *                   临时状态）、反广告查询缓存与解封申请记录；
+ *                   不绑（或 STATE_BACKEND=kv）则自动退回 KV。
  *
  * 管理群必须开启话题选项，并将机器人设为管理员。
  *
@@ -36,8 +38,9 @@
  *
  * 消息编辑同步：
  *   用户或管理员编辑一条已转发消息时，另一侧的机器人副本同步修改
- *   （文字、媒体说明、媒体替换均可）。对应关系在转发时写入 KV
- *   （emap:<chatId>:<messageId>，3 天过期；Telegram 编辑窗口约 48 小时）。
+ *   （文字、媒体说明、媒体替换均可）。对应关系在转发时写入 D1
+ *   hot_kv（emap:<chatId>:<messageId>，3 天过期；无 D1 时写 KV，
+ *   读取时 D1 未命中会兜底查 KV，部署前消息的编辑同步不断）。
  *   删除消息 Telegram 不向机器人推送通知，无法同步。
  *   注意：webhook 的 allowed_updates 必须包含 edited_message，编辑事件
  *   才会推送；Worker 首次处理更新时自检并自动补齐（ensureWebhook）。
@@ -311,11 +314,10 @@ export default {
     // 先记再处理，24 小时过期；处理中途异常也照常返回 200，Telegram
     // 不会因此重发，所以先记不会丢消息。
     if (update.update_id != null && !update.message_reaction) {
-      const seenKey = `update_seen:${update.update_id}`;
-      if (await env.BOT_DATA.get(seenKey)) {
+      // D1 原子去重（无 D1 时退回 KV 先读后写）；D1 故障 fail-open。
+      if (!(await claimUpdate(env, update.update_id))) {
         return new Response("OK", { status: 200 });
       }
-      await env.BOT_DATA.put(seenKey, "1", { expirationTtl: 86400 });
     }
 
     try {
@@ -379,7 +381,456 @@ function usernameText(user) {
   return user.username ? `@${user.username}` : "未设置";
 }
 
-async function saveProfile(user, env) {
+// ---------- 存储层：D1 热数据 + KV 低频/兜底 ----------
+// 聊天热路径（每条消息必写：去重、emap、资料、刷屏、验证临时
+// 状态）走 D1；KV 只留配置、封禁记录等低频数据与回滚同步。
+// 没绑 BOT_DB 或 STATE_BACKEND=kv 时全部退回原 KV 逻辑。
+// 表：hot_kv(key,value,expires_at) 镜像 KV 临时键；
+// user_state 一行一个用户（资料/验证/封禁/话题/禁言/申诉状态），
+// kv_backfilled=1 表示已把旧 KV 状态合并进来，之后不再读 KV。
+function useD1Sync(env) {
+  return Boolean(env?.BOT_DB) &&
+    String(env?.STATE_BACKEND || "").toLowerCase() !== "kv";
+}
+
+async function d1Available(env) {
+  if (!useD1Sync(env)) return false;
+  if (d1Ready) return true;
+  return ensureD1(env);
+}
+
+// 配置内存缓存：屏蔽词/开关/强度/刷屏规则每条消息都要读，
+// 缓存 45 秒，管理员命令改配置时主动失效本 isolate 的缓存。
+const CONFIG_CACHE_TTL_MS = 45 * 1000;
+const configCaches = new WeakMap();
+
+async function cachedConfig(env, key, loader) {
+  let map = configCaches.get(env);
+  if (!map) {
+    map = new Map();
+    configCaches.set(env, map);
+  }
+  const hit = map.get(key);
+  if (hit && Date.now() - hit.at < CONFIG_CACHE_TTL_MS) return hit.value;
+  const value = await loader();
+  map.set(key, { at: Date.now(), value });
+  return value;
+}
+
+function invalidateConfig(env, key) {
+  const map = configCaches.get(env);
+  if (!map) return;
+  if (key) map.delete(key);
+  else map.clear();
+}
+
+// hot_kv 过期清理：每 32 次热写入顺带删一批过期行，不加 cron。
+let hotWriteCount = 0;
+async function maybeCleanupHotKv(env) {
+  hotWriteCount += 1;
+  if (hotWriteCount % 32 !== 0) return;
+  try {
+    await env.BOT_DB.prepare(
+      "DELETE FROM hot_kv WHERE key IN (" +
+      "SELECT key FROM hot_kv WHERE expires_at IS NOT NULL AND expires_at <= ? " +
+      "ORDER BY expires_at LIMIT 100)"
+    ).bind(Date.now()).run();
+  } catch {}
+}
+
+// 过渡期兜底读 KV 的键前缀：部署前写入 KV 的 emap/验证临时
+// 状态在 D1 未命中时仍能读到；hotDelete 会连 KV 一起删，
+// 避免旧值在删除后被兜底读复活。
+const HOT_KV_FALLBACK_PREFIXES = [
+  "emap:", "vhold:", "vprompt", "vquiz", "vchal", "vfail:",
+  "vcool:", "spam:", "aswarn:", "asnotice:", "topic_rebuilt_at:"
+];
+
+async function hotGet(env, key) {
+  if (await d1Available(env)) {
+    try {
+      const row = await env.BOT_DB.prepare(
+        "SELECT value, expires_at FROM hot_kv WHERE key = ?"
+      ).bind(key).first();
+      if (row) {
+        if (row.expires_at != null && Number(row.expires_at) <= Date.now()) return null;
+        return row.value;
+      }
+    } catch (e) {
+      console.error("hotGet D1 failed:", key, e?.message || String(e));
+    }
+  }
+  if (!useD1Sync(env) ||
+      HOT_KV_FALLBACK_PREFIXES.some(prefix => key.startsWith(prefix))) {
+    try {
+      return await env.BOT_DATA.get(key);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function hotPut(env, key, value, ttlSeconds) {
+  const expiresAt = ttlSeconds ? Date.now() + ttlSeconds * 1000 : null;
+  if (await d1Available(env)) {
+    try {
+      await env.BOT_DB.prepare(
+        "INSERT INTO hot_kv (key, value, expires_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, " +
+        "expires_at = excluded.expires_at"
+      ).bind(key, String(value), expiresAt).run();
+      await maybeCleanupHotKv(env);
+      return true;
+    } catch (e) {
+      console.error("hotPut D1 failed, fallback KV:", key, e?.message || String(e));
+    }
+  }
+  try {
+    await env.BOT_DATA.put(key, String(value),
+      ttlSeconds ? { expirationTtl: ttlSeconds } : undefined);
+    return true;
+  } catch (e) {
+    console.error("hotPut KV failed:", key, e?.message || String(e));
+    return false;
+  }
+}
+
+async function hotDelete(env, key) {
+  if (await d1Available(env)) {
+    try {
+      await env.BOT_DB.prepare("DELETE FROM hot_kv WHERE key = ?").bind(key).run();
+    } catch (e) {
+      console.error("hotDelete D1 failed:", key, e?.message || String(e));
+    }
+  }
+  // 连 KV 旧键一起删，防止过渡期兜底读把已删状态读回来。
+  try {
+    await env.BOT_DATA.delete(key);
+  } catch {}
+}
+
+// Webhook 去重：D1 原子 INSERT OR IGNORE，changes=0 即重复。
+// D1 故障时 fail-open 放行，不把正常消息误判为重复丢掉。
+async function claimUpdate(env, updateId) {
+  const key = `update_seen:${updateId}`;
+  const now = Date.now();
+  if (await d1Available(env)) {
+    try {
+      const results = await env.BOT_DB.batch([
+        env.BOT_DB.prepare(
+          "DELETE FROM hot_kv WHERE key = ? AND expires_at IS NOT NULL AND expires_at <= ?"
+        ).bind(key, now),
+        env.BOT_DB.prepare(
+          "INSERT OR IGNORE INTO hot_kv (key, value, expires_at) VALUES (?, ?, ?)"
+        ).bind(key, "1", now + 86400 * 1000)
+      ]);
+      await maybeCleanupHotKv(env);
+      return Number(results?.[1]?.meta?.changes ?? 1) > 0;
+    } catch (e) {
+      console.error("claimUpdate D1 failed, fail-open:", e?.message || String(e));
+      return true;
+    }
+  }
+  if (await env.BOT_DATA.get(key)) return false;
+  await env.BOT_DATA.put(key, "1", { expirationTtl: 86400 });
+  return true;
+}
+
+function parseProfileRaw(raw) {
+  try {
+    const profile = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return profile && typeof profile === "object" ? profile : null;
+  } catch {
+    return null;
+  }
+}
+
+const USER_STATE_FIELDS = {
+  profile: ["profile", value => value == null ? null : JSON.stringify(value)],
+  username: ["username", value => value || null],
+  verified: ["verified", value => value ? 1 : 0],
+  banned: ["banned", value => value ? 1 : 0],
+  topicClosed: ["topic_closed", value => value ? 1 : 0],
+  topicThreadId: ["topic_thread_id", value => value == null ? null : Number(value)],
+  mutedUntil: ["muted_until", value => Number(value) || 0],
+  appealState: ["appeal_state", value => value || null],
+  appealStateExpiresAt: ["appeal_state_expires_at", value => value == null ? null : Number(value)],
+  aswhite: ["aswhite", value => value ? 1 : 0],
+  kvBackfilled: ["kv_backfilled", value => value ? 1 : 0]
+};
+
+// user_state 部分更新（upsert）；失败只记日志返回 false，
+// 调用方对资料等关键数据自行兜底写 KV。
+async function updateUserState(env, userId, fields, state = null) {
+  const entries = Object.entries(USER_STATE_FIELDS)
+    .filter(([name]) => Object.prototype.hasOwnProperty.call(fields, name));
+  if (!entries.length) return true;
+  if (!(await d1Available(env))) return false;
+  const columns = entries.map(([, [column]]) => column);
+  const values = entries.map(([name, [, convert]]) => convert(fields[name]));
+  const sql =
+    `INSERT INTO user_state (user_id, ${columns.join(", ")}, updated_at) ` +
+    `VALUES (${["?", ...columns.map(() => "?"), "?"].join(", ")}) ` +
+    "ON CONFLICT(user_id) DO UPDATE SET " +
+    columns.map(column => `${column} = excluded.${column}`).join(", ") +
+    ", updated_at = excluded.updated_at";
+  try {
+    await env.BOT_DB.prepare(sql)
+      .bind(String(userId), ...values, Date.now()).run();
+  } catch (e) {
+    console.error("updateUserState failed:", userId, e?.message || String(e));
+    return false;
+  }
+  if (state) {
+    for (const [name] of entries) state[name] = fields[name];
+  }
+  return true;
+}
+
+function stateFromParts(userId, parts) {
+  const now = Date.now();
+  const appealState = parts.appealState &&
+    (!parts.appealStateExpiresAt || parts.appealStateExpiresAt > now)
+    ? parts.appealState : null;
+  return {
+    userId: String(userId),
+    profile: parts.profile || null,
+    username: parts.username || "",
+    verified: Boolean(parts.verified),
+    banned: Boolean(parts.banned),
+    topicClosed: Boolean(parts.topicClosed),
+    topicThreadId: parts.topicThreadId ? Number(parts.topicThreadId) : null,
+    mutedUntil: Number(parts.mutedUntil) || 0,
+    appealState,
+    appealStateExpiresAt: appealState ? (parts.appealStateExpiresAt || null) : null,
+    aswhite: Boolean(parts.aswhite),
+    heldRaw: parts.heldRaw || null,
+    aswarnRaw: parts.aswarnRaw || null
+  };
+}
+
+async function readLegacyUserState(env, userId) {
+  const get = async key => {
+    try {
+      return await env.BOT_DATA.get(key);
+    } catch {
+      return null;
+    }
+  };
+  const [verified, ban, topicClosed, profileRaw, userTopic, muted,
+    appealState, aswhite, held, aswarn] = await Promise.all([
+    get(`verified:${userId}`), get(`ban:${userId}`),
+    get(`topic_closed:${userId}`), get(`profile:${userId}`),
+    get(`user_topic:${userId}`), get(`muted:${userId}`),
+    get(`appeal_state:${userId}`), get(`aswhite:${userId}`),
+    get(`vhold:${userId}`), get(`aswarn:${userId}`)
+  ]);
+  const profile = parseProfileRaw(profileRaw);
+  let mutedUntil = 0;
+  if (muted === "perm") mutedUntil = -1;
+  else if (muted && Number(muted) > Date.now()) mutedUntil = Number(muted);
+  return {
+    profile,
+    username: String(profile?.username || "").toLowerCase(),
+    verified: verified === "1",
+    banned: ban === "1",
+    topicClosed: topicClosed === "1",
+    topicThreadId: userTopic ? Number(userTopic) : null,
+    mutedUntil,
+    appealState: appealState || null,
+    appealStateExpiresAt: appealState ? Date.now() + 3600 * 1000 : null,
+    aswhite: aswhite === "1",
+    heldRaw: held || null,
+    aswarnRaw: aswarn || null
+  };
+}
+
+// 入站一次查询拿到用户全部状态（user_state 一行 + 扣留/提醒
+// 两个 hot_kv 左连接）。首次触达时把旧 KV 状态合并回填，
+// 之后 kv_backfilled=1，热路径零 KV 读。无 D1 返回 null，
+// 调用方走原 KV 逻辑；D1 查询故障时用 KV 旧键拼状态兜底。
+async function loadUserState(env, userId) {
+  userId = String(userId);
+  if (!(await d1Available(env))) return null;
+  let row = null;
+  try {
+    row = await env.BOT_DB.prepare(
+      "SELECT u.profile, u.username, u.verified, u.banned, u.topic_closed, " +
+      "u.topic_thread_id, u.muted_until, u.appeal_state, " +
+      "u.appeal_state_expires_at, u.aswhite, u.kv_backfilled, " +
+      "h1.value AS held_value, h1.expires_at AS held_expires_at, " +
+      "h2.value AS aswarn_value, h2.expires_at AS aswarn_expires_at " +
+      "FROM (SELECT ? AS base_id) base " +
+      "LEFT JOIN user_state u ON u.user_id = base.base_id " +
+      "LEFT JOIN hot_kv h1 ON h1.key = 'vhold:' || base.base_id " +
+      "LEFT JOIN hot_kv h2 ON h2.key = 'aswarn:' || base.base_id"
+    ).bind(userId).first();
+  } catch (e) {
+    console.error("loadUserState D1 failed, fallback KV:", e?.message || String(e));
+    return stateFromParts(userId, await readLegacyUserState(env, userId));
+  }
+  const now = Date.now();
+  const heldRaw = row?.held_value &&
+    (row.held_expires_at == null || Number(row.held_expires_at) > now)
+    ? row.held_value : null;
+  const aswarnRaw = row?.aswarn_value &&
+    (row.aswarn_expires_at == null || Number(row.aswarn_expires_at) > now)
+    ? row.aswarn_value : null;
+  const fromRow = {
+    profile: parseProfileRaw(row?.profile),
+    username: row?.username || "",
+    verified: Number(row?.verified) === 1,
+    banned: Number(row?.banned) === 1,
+    topicClosed: Number(row?.topic_closed) === 1,
+    topicThreadId: row?.topic_thread_id ? Number(row.topic_thread_id) : null,
+    mutedUntil: Number(row?.muted_until) || 0,
+    appealState: row?.appeal_state || null,
+    appealStateExpiresAt: row?.appeal_state_expires_at
+      ? Number(row.appeal_state_expires_at) : null,
+    aswhite: Number(row?.aswhite) === 1,
+    heldRaw,
+    aswarnRaw
+  };
+  if (Number(row?.kv_backfilled) === 1) return stateFromParts(userId, fromRow);
+
+  const legacy = await readLegacyUserState(env, userId);
+  const merged = {
+    profile: fromRow.profile || legacy.profile,
+    username: fromRow.username || legacy.username,
+    verified: fromRow.verified || legacy.verified,
+    banned: fromRow.banned || legacy.banned,
+    topicClosed: fromRow.topicClosed || legacy.topicClosed,
+    topicThreadId: fromRow.topicThreadId || legacy.topicThreadId,
+    mutedUntil: fromRow.mutedUntil !== 0 ? fromRow.mutedUntil : legacy.mutedUntil,
+    appealState: fromRow.appealState || legacy.appealState,
+    appealStateExpiresAt: fromRow.appealState
+      ? fromRow.appealStateExpiresAt : legacy.appealStateExpiresAt,
+    aswhite: fromRow.aswhite || legacy.aswhite,
+    heldRaw: fromRow.heldRaw || legacy.heldRaw,
+    aswarnRaw: fromRow.aswarnRaw || legacy.aswarnRaw
+  };
+  if (!fromRow.heldRaw && legacy.heldRaw) {
+    await hotPut(env, `vhold:${userId}`, legacy.heldRaw, 86400);
+  }
+  if (!fromRow.aswarnRaw && legacy.aswarnRaw) {
+    await hotPut(env, `aswarn:${userId}`, legacy.aswarnRaw, 86400);
+  }
+  await updateUserState(env, userId, { ...merged, kvBackfilled: true });
+  return stateFromParts(userId, merged);
+}
+
+async function getProfile(env, userId, state = null) {
+  if (state?.profile) return state.profile;
+  if (await d1Available(env)) {
+    try {
+      const row = await env.BOT_DB.prepare(
+        "SELECT profile FROM user_state WHERE user_id = ?"
+      ).bind(String(userId)).first();
+      const profile = parseProfileRaw(row?.profile);
+      if (profile) return profile;
+    } catch (e) {
+      console.error("getProfile D1 failed:", e?.message || String(e));
+    }
+  }
+  try {
+    return parseProfileRaw(await env.BOT_DATA.get(`profile:${userId}`));
+  } catch {
+    return null;
+  }
+}
+
+// 话题 -> 用户反查：D1 user_state 优先，KV topic_user 兜底并回填。
+async function getTopicUser(env, threadId) {
+  if (await d1Available(env)) {
+    try {
+      const row = await env.BOT_DB.prepare(
+        "SELECT user_id FROM user_state WHERE topic_thread_id = ? " +
+        "ORDER BY updated_at DESC LIMIT 1"
+      ).bind(Number(threadId)).first();
+      if (row?.user_id) return String(row.user_id);
+    } catch (e) {
+      console.error("getTopicUser D1 failed:", e?.message || String(e));
+    }
+  }
+  let userId = null;
+  try {
+    userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
+  } catch {}
+  if (userId && useD1Sync(env)) {
+    await updateUserState(env, userId, { topicThreadId: Number(threadId) });
+  }
+  return userId ? String(userId) : null;
+}
+
+// 注册用户数：D1 资料与 KV 旧资料按 ID 去重合并，避免迁移后变小。
+async function countRegisteredUsers(env) {
+  const ids = new Set();
+  let cursor;
+  do {
+    const page = await env.BOT_DATA.list({
+      prefix: "profile:",
+      limit: 1000,
+      ...(cursor ? { cursor } : {})
+    });
+    for (const item of page.keys) ids.add(item.name.slice("profile:".length));
+    cursor = page.list_complete ? null : page.cursor;
+  } while (cursor);
+  if (await d1Available(env)) {
+    try {
+      const { results } = await env.BOT_DB.prepare(
+        "SELECT user_id FROM user_state WHERE profile IS NOT NULL"
+      ).all();
+      for (const row of results || []) ids.add(String(row.user_id));
+    } catch (e) {
+      console.error("countRegisteredUsers D1 failed:", e?.message || String(e));
+    }
+  }
+  return ids.size;
+}
+
+// 申诉状态：D1 user_state 为准，低频同步一份到 KV 保回滚。
+async function setAppealState(env, userId, value, state = null) {
+  const expiresAt = value ? Date.now() + 3600 * 1000 : null;
+  if (useD1Sync(env)) {
+    await updateUserState(env, userId,
+      { appealState: value, appealStateExpiresAt: expiresAt }, state);
+  }
+  try {
+    if (value) {
+      await env.BOT_DATA.put(`appeal_state:${userId}`, value,
+        { expirationTtl: 3600 });
+    } else {
+      await env.BOT_DATA.delete(`appeal_state:${userId}`);
+    }
+  } catch {}
+  if (state) {
+    state.appealState = value;
+    state.appealStateExpiresAt = expiresAt;
+  }
+}
+
+async function getAppealState(env, userId, state = null) {
+  if (state) return state.appealState;
+  const loaded = await loadUserState(env, userId);
+  if (loaded) return loaded.appealState;
+  try {
+    return await env.BOT_DATA.get(`appeal_state:${userId}`);
+  } catch {
+    return null;
+  }
+}
+
+// 验证通过打标：KV verified: 低频同步一份保回滚，D1 为准。
+async function markVerified(env, userId, state = null) {
+  try {
+    await env.BOT_DATA.put(`verified:${userId}`, "1");
+  } catch {}
+  await updateUserState(env, userId, { verified: true }, state);
+  if (state) state.verified = true;
+}
+
+async function saveProfile(user, env, state = null) {
   const id = String(user.id);
   const profile = {
     id,
@@ -389,6 +840,36 @@ async function saveProfile(user, env) {
     display: displayName(user),
     updatedAt: Date.now()
   };
+
+  if (useD1Sync(env)) {
+    if (!state) state = await loadUserState(env, id);
+    const old = state?.profile || null;
+    const changed = !old ||
+      old.display !== profile.display ||
+      old.username !== profile.username;
+    const usernameLower = profile.username.toLowerCase();
+    // 资料没变就不写：热路径每条消息零写入。
+    if (!old || changed || (state && state.username !== usernameLower)) {
+      const ok = await updateUserState(env, id,
+        { profile, username: usernameLower }, state);
+      if (!ok) {
+        // D1 写失败兜底写 KV，资料不丢。
+        try {
+          if (old?.username &&
+              old.username.toLowerCase() !== usernameLower) {
+            await env.BOT_DATA.delete(`username:${old.username.toLowerCase()}`);
+          }
+          if (profile.username) {
+            await env.BOT_DATA.put(`username:${usernameLower}`, id);
+          }
+          await env.BOT_DATA.put(`profile:${id}`, JSON.stringify(profile));
+        } catch {}
+      }
+    } else if (state) {
+      state.profile = profile;
+    }
+    return { profile, changed, isNew: !old };
+  }
 
   const key = `profile:${id}`;
   const oldRaw = await env.BOT_DATA.get(key);
@@ -427,10 +908,17 @@ function profileButton(userId) {
   };
 }
 
-async function getTopicForUser(userId, user, env) {
+async function getTopicForUser(userId, user, env, state = null) {
+  if (state?.topicThreadId) return Number(state.topicThreadId);
+  if (useD1Sync(env) && !state) {
+    state = await loadUserState(env, userId);
+    if (state?.topicThreadId) return Number(state.topicThreadId);
+  }
   const key = `user_topic:${userId}`;
-  const existing = await env.BOT_DATA.get(key);
-  if (existing) return Number(existing);
+  if (!useD1Sync(env)) {
+    const existing = await env.BOT_DATA.get(key);
+    if (existing) return Number(existing);
+  }
 
   const title = `${displayName(user)} · ${userId}`.slice(0, 120);
   const info = [
@@ -444,6 +932,7 @@ async function getTopicForUser(userId, user, env) {
   ].join("\n");
 
   // 建一个新话题、保存映射并发送资料卡，返回话题 ID 与发卡结果。
+  // 映射低频同步写 KV（保回滚与 topic_user 反查兜底），D1 为准。
   const createAndCard = async () => {
     let topic;
     try {
@@ -463,6 +952,8 @@ async function getTopicForUser(userId, user, env) {
     }
     await env.BOT_DATA.put(key, String(topic.message_thread_id));
     await env.BOT_DATA.put(`topic_user:${topic.message_thread_id}`, String(userId));
+    await updateUserState(env, userId,
+      { topicThreadId: Number(topic.message_thread_id) }, state);
     const card = await sendTopicInfoCard(userId, info, env, topic.message_thread_id);
     return { threadId: topic.message_thread_id, card };
   };
@@ -476,6 +967,7 @@ async function getTopicForUser(userId, user, env) {
     console.warn(`[topic] ghost topic ${created.threadId} for user ${userId}, recreating once`);
     await env.BOT_DATA.delete(`topic_user:${created.threadId}`);
     await env.BOT_DATA.delete(key);
+    await updateUserState(env, userId, { topicThreadId: null }, state);
     created = await createAndCard();
   }
   return created.threadId;
@@ -542,22 +1034,29 @@ function isTopicClosedError(error) {
   return /topic.*closed|closed.*topic|chat.*closed/i.test(msg);
 }
 
-async function recreateTopicForUser(userId, user, env, oldThreadId) {
+async function recreateTopicForUser(userId, user, env, oldThreadId, state = null) {
   console.warn(`[topic] missing for user ${userId}, old thread ${oldThreadId}, recreating`);
-  // 节流：60 秒内只重建一次，避免 KV 未扩散时连续消息各建一个话题。
-  const lastRebuiltRaw = await env.BOT_DATA.get(`topic_rebuilt_at:${userId}`);
+  // 节流：60 秒内只重建一次，避免连续消息各建一个话题。
+  const lastRebuiltRaw = await hotGet(env, `topic_rebuilt_at:${userId}`);
   const lastRebuilt = lastRebuiltRaw ? Number(lastRebuiltRaw) : 0;
   if (lastRebuilt && Date.now() - lastRebuilt < 60 * 1000) {
-    const current = await env.BOT_DATA.get(`user_topic:${userId}`);
+    let current = state?.topicThreadId || null;
+    if (!current && useD1Sync(env)) {
+      current = (await loadUserState(env, userId))?.topicThreadId || null;
+    }
+    if (!current && !useD1Sync(env)) {
+      current = await env.BOT_DATA.get(`user_topic:${userId}`);
+    }
     if (current) {
       console.warn(`[topic] rebuild throttled for user ${userId}, reusing ${current}`);
       return Number(current);
     }
   }
-  await env.BOT_DATA.put(`topic_rebuilt_at:${userId}`, String(Date.now()));
+  await hotPut(env, `topic_rebuilt_at:${userId}`, String(Date.now()), 3600);
   if (oldThreadId) await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
   await env.BOT_DATA.delete(`user_topic:${userId}`);
-  const newThreadId = await getTopicForUser(userId, user, env);
+  await updateUserState(env, userId, { topicThreadId: null }, state);
+  const newThreadId = await getTopicForUser(userId, user, env, state);
   try {
     await tg("sendMessage", {
       chat_id: adminChatId(env),
@@ -578,7 +1077,7 @@ async function recreateTopicForUser(userId, user, env, oldThreadId) {
 // 注意：Telegram 对已删除话题有时不报错，而是把消息悄悄发到 General，
 // 返回的 Message 里 message_thread_id 与请求的不一致（或缺失）。
 // 这种情况也要按话题失效处理，否则消息就留在 General 里。
-async function withTopicRetry(userId, user, env, threadId, fn) {
+async function withTopicRetry(userId, user, env, threadId, fn, state = null) {
   try {
     const result = await fn(threadId);
     const returnedThreadId = result && typeof result === "object" ? result.message_thread_id : undefined;
@@ -593,32 +1092,48 @@ async function withTopicRetry(userId, user, env, threadId, fn) {
     if (isTopicClosedError(error)) {
       console.warn(`[topic] closed for user ${userId}, thread ${threadId}, not recreating`);
       await env.BOT_DATA.put(`topic_closed:${userId}`, "1");
+      await updateUserState(env, userId, { topicClosed: true }, state);
       return { threadId, result: null, closed: true };
     }
     if (!isMissingTopicError(error)) throw error;
-    const newThreadId = await recreateTopicForUser(userId, user, env, threadId);
+    const newThreadId = await recreateTopicForUser(userId, user, env, threadId, state);
     return { threadId: newThreadId, result: await fn(newThreadId) };
   }
 }
 
-async function isBanned(userId, env) {
+async function isBanned(userId, env, state = null) {
+  if (state) return Boolean(state.banned);
+  const loaded = await loadUserState(env, userId);
+  if (loaded) return Boolean(loaded.banned);
   return (await env.BOT_DATA.get(`ban:${userId}`)) === "1";
 }
 
+async function isTopicClosed(userId, env, state = null) {
+  if (state) return Boolean(state.topicClosed);
+  const loaded = await loadUserState(env, userId);
+  if (loaded) return Boolean(loaded.topicClosed);
+  return (await env.BOT_DATA.get(`topic_closed:${userId}`)) === "1";
+}
+
 async function getFilterEnabled(env) {
-  const value = await env.BOT_DATA.get("config:filter_enabled");
-  return value !== "0";
+  return cachedConfig(env, "filter_enabled", async () => {
+    const value = await env.BOT_DATA.get("config:filter_enabled");
+    return value !== "0";
+  });
 }
 
 async function getWords(env) {
-  const raw = await env.BOT_DATA.get("config:blocked_words");
-  if (!raw) return [];
-  try {
-    const words = JSON.parse(raw);
-    return Array.isArray(words) ? words : [];
-  } catch {
-    return [];
-  }
+  const words = await cachedConfig(env, "blocked_words", async () => {
+    const raw = await env.BOT_DATA.get("config:blocked_words");
+    if (!raw) return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  return [...words];
 }
 
 async function containsBlockedWord(text, env) {
@@ -632,17 +1147,20 @@ async function containsBlockedWord(text, env) {
 // 都不发，新用户也不建话题/发新用户卡），只留封禁记录供
 // /banned 查看；关闭时照常提醒。默认关闭。
 async function getSilentBanEnabled(env) {
-  return (await env.BOT_DATA.get("config:silent_ban")) === "1";
+  return cachedConfig(env, "silent_ban", async () =>
+    (await env.BOT_DATA.get("config:silent_ban")) === "1");
 }
 
 async function setSilentBanEnabled(enabled, env) {
   await env.BOT_DATA.put("config:silent_ban", enabled ? "1" : "0");
+  invalidateConfig(env, "silent_ban");
 }
 
 // 封禁并记录时间、原因与原文，供 /banned <ID> 查看。
 // 已有封禁记录时保留最初那条（最初为什么被封最有参考价值），
-// 不被后续手动封禁/关话题覆盖。
-async function banUser(userId, info, env) {
+// 不被后续手动封禁/关话题覆盖。KV ban: 低频同步保回滚与名单，
+// D1 user_state.banned 为热路径判定依据。
+async function banUser(userId, info, env, state = null) {
   await env.BOT_DATA.put(`ban:${userId}`, "1");
   const existing = await env.BOT_DATA.get(`ban_info:${userId}`);
   if (!existing) {
@@ -653,13 +1171,22 @@ async function banUser(userId, info, env) {
       source: String(info?.source || "")
     }));
   }
+  await updateUserState(env, userId, { banned: true }, state);
+  if (state) state.banned = true;
 }
 
-async function unbanUser(userId, env) {
+async function unbanUser(userId, env, state = null) {
   await env.BOT_DATA.delete(`ban:${userId}`);
   await env.BOT_DATA.delete(`ban_info:${userId}`);
   await env.BOT_DATA.delete(`topic_closed:${userId}`);
   await env.BOT_DATA.put(`aswhite:${userId}`, "1");
+  await updateUserState(env, userId,
+    { banned: false, topicClosed: false, aswhite: true }, state);
+  if (state) {
+    state.banned = false;
+    state.topicClosed = false;
+    state.aswhite = true;
+  }
 }
 
 async function getBanInfo(userId, env) {
@@ -692,6 +1219,7 @@ async function ensureDefaultWords(env) {
     await env.BOT_DATA.put("config:defaults_seeded", "1");
     if (existing !== null) return;
     await env.BOT_DATA.put("config:blocked_words", JSON.stringify(DEFAULT_BLOCKED_WORDS));
+    invalidateConfig(env, "blocked_words");
     await tg("sendMessage", {
       chat_id: adminChatId(env),
       text: [
@@ -722,8 +1250,10 @@ const ANTISPAM_LEVELS = [
 ];
 
 async function getAntispamLevel(env) {
-  const value = await env.BOT_DATA.get("config:antispam_level");
-  return ANTISPAM_LEVELS.some(level => level.key === value) ? value : "standard";
+  return cachedConfig(env, "antispam_level", async () => {
+    const value = await env.BOT_DATA.get("config:antispam_level");
+    return ANTISPAM_LEVELS.some(level => level.key === value) ? value : "standard";
+  });
 }
 
 function antispamLevelLabel(key) {
@@ -732,7 +1262,8 @@ function antispamLevelLabel(key) {
 
 let d1Ready = false;
 async function ensureD1(env) {
-  if (!env.BOT_DB || d1Ready) return Boolean(env.BOT_DB);
+  if (!useD1Sync(env)) return false;
+  if (d1Ready) return true;
   try {
     await env.BOT_DB.batch([
       env.BOT_DB.prepare(
@@ -744,6 +1275,28 @@ async function ensureD1(env) {
         "CREATE TABLE IF NOT EXISTS appeals (" +
         "user_id TEXT PRIMARY KEY, status TEXT NOT NULL, platforms TEXT NOT NULL DEFAULT '', " +
         "explanation TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, decided_at INTEGER)"
+      ),
+      env.BOT_DB.prepare(
+        "CREATE TABLE IF NOT EXISTS hot_kv (" +
+        "key TEXT PRIMARY KEY, value TEXT NOT NULL, expires_at INTEGER)"
+      ),
+      env.BOT_DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_hot_kv_expires ON hot_kv (expires_at)"
+      ),
+      env.BOT_DB.prepare(
+        "CREATE TABLE IF NOT EXISTS user_state (" +
+        "user_id TEXT PRIMARY KEY, profile TEXT, username TEXT, " +
+        "verified INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0, " +
+        "topic_closed INTEGER NOT NULL DEFAULT 0, topic_thread_id INTEGER, " +
+        "muted_until INTEGER NOT NULL DEFAULT 0, appeal_state TEXT, " +
+        "appeal_state_expires_at INTEGER, aswhite INTEGER NOT NULL DEFAULT 0, " +
+        "kv_backfilled INTEGER NOT NULL DEFAULT 0, updated_at INTEGER)"
+      ),
+      env.BOT_DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_user_state_username ON user_state (username)"
+      ),
+      env.BOT_DB.prepare(
+        "CREATE INDEX IF NOT EXISTS idx_user_state_topic ON user_state (topic_thread_id)"
       )
     ]);
     d1Ready = true;
@@ -854,10 +1407,12 @@ async function checkPlatform(userId, platform, env) {
 }
 
 // 综合判定：{ action: "pass" | "warn" | "ban", platforms: ["Combot CAS", ...] }
-async function evaluateAntispam(userId, env) {
+async function evaluateAntispam(userId, env, state = null) {
   const level = await getAntispamLevel(env);
   if (level === "off") return { action: "pass", platforms: [], level };
-  if ((await env.BOT_DATA.get(`aswhite:${userId}`)) === "1") {
+  const aswhite = state ? state.aswhite
+    : (await env.BOT_DATA.get(`aswhite:${userId}`)) === "1";
+  if (aswhite) {
     return { action: "pass", platforms: [], level };
   }
   const [cas, lols, gky] = await Promise.all([
@@ -921,15 +1476,16 @@ async function saveAppeal(userId, appeal, env) {
 
 // 命中标记静默封禁：不建话题、管理群不提醒；通知用户原因并
 // 给一次申诉入口。申诉已用过（待审核/被驳回）则只回状态。
-async function antispamBan(message, platforms, env) {
+async function antispamBan(message, platforms, env, state = null) {
   const userId = String(message.from.id);
-  await saveProfile(message.from, env);
+  await saveProfile(message.from, env, state);
   await banUser(userId, {
     reason: `被反广告平台标记（${platforms.join("、")}）`,
     text: message.text || message.caption || "",
     source: "antispam"
-  }, env);
-  await env.BOT_DATA.delete(`vhold:${userId}`);
+  }, env, state);
+  await hotDelete(env, `vhold:${userId}`);
+  if (state) state.heldRaw = null;
   await sendAntispamBanNotice(message.chat.id, userId, platforms, env);
 }
 
@@ -1003,7 +1559,7 @@ async function buildAntispamPanel(env) {
     "LOLS：免密钥，已启用" + (env.CAS_API_KEY ? "" : "（托底）"),
     "神膠 GKY：公开查询页，已启用",
     `Combot CAS：${env.CAS_API_KEY ? "已配置密钥，已启用" : "未配置密钥（CAS_API_KEY），未启用"}`,
-    `数据存储：${env.BOT_DB ? "D1 数据库" : "KV（未绑 D1 时自动托底）"}`,
+    `数据存储：${useD1Sync(env) ? "D1 数据库" : "KV（未绑 D1 时自动托底）"}`,
     "",
     ...ANTISPAM_LEVELS.map(item =>
       `${item.key === level ? "✅" : "▫️"} ${item.label}：${item.desc}`),
@@ -1145,28 +1701,46 @@ function parseDuration(value) {
 // 数组，滑窗修剪），禁言状态存 muted:<userId>（"perm" 或到期时间）。
 // 禁言期间的消息在 handleMessage 里静默丢弃：不转发、不回复。
 async function getSpamConfig(env) {
-  const raw = await env.BOT_DATA.get("config:spam");
-  if (!raw) {
-    return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
-  }
-  try {
-    const value = JSON.parse(raw);
-    return {
-      enabled: value.enabled === true,
-      windowMs: Number(value.windowMs) > 0 ? Number(value.windowMs) : 60 * 1000,
-      threshold: Number(value.threshold) > 0 ? Math.floor(Number(value.threshold)) : 5,
-      muteMs: Number(value.muteMs) >= 0 ? Number(value.muteMs) : 10 * 60 * 1000
-    };
-  } catch {
-    return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
-  }
+  const config = await cachedConfig(env, "spam", async () => {
+    const raw = await env.BOT_DATA.get("config:spam");
+    if (!raw) {
+      return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
+    }
+    try {
+      const value = JSON.parse(raw);
+      return {
+        enabled: value.enabled === true,
+        windowMs: Number(value.windowMs) > 0 ? Number(value.windowMs) : 60 * 1000,
+        threshold: Number(value.threshold) > 0 ? Math.floor(Number(value.threshold)) : 5,
+        muteMs: Number(value.muteMs) >= 0 ? Number(value.muteMs) : 10 * 60 * 1000
+      };
+    } catch {
+      return { enabled: false, windowMs: 60 * 1000, threshold: 5, muteMs: 10 * 60 * 1000 };
+    }
+  });
+  return { ...config };
 }
 
 async function saveSpamConfig(config, env) {
   await env.BOT_DATA.put("config:spam", JSON.stringify(config));
+  invalidateConfig(env, "spam");
 }
 
-async function isMuted(userId, env) {
+async function isMuted(userId, env, state = null) {
+  if (state || useD1Sync(env)) {
+    const loaded = state || await loadUserState(env, userId);
+    if (loaded) {
+      const until = Number(loaded.mutedUntil) || 0;
+      if (until === -1 || until > Date.now()) return true;
+      if (until !== 0) {
+        await updateUserState(env, userId, { mutedUntil: 0 }, loaded);
+        try {
+          await env.BOT_DATA.delete(`muted:${userId}`);
+        } catch {}
+      }
+      return false;
+    }
+  }
   const raw = await env.BOT_DATA.get(`muted:${userId}`);
   if (!raw) return false;
   if (raw === "perm") return true;
@@ -1176,30 +1750,41 @@ async function isMuted(userId, env) {
   return false;
 }
 
-async function setMute(userId, muteMs, env) {
-  if (!muteMs || muteMs <= 0) {
-    await env.BOT_DATA.put(`muted:${userId}`, "perm");
-    return;
-  }
-  await env.BOT_DATA.put(`muted:${userId}`, String(Date.now() + muteMs), {
-    expirationTtl: Math.ceil(muteMs / 1000) + 60
-  });
+async function setMute(userId, muteMs, env, state = null) {
+  const mutedUntil = !muteMs || muteMs <= 0 ? -1 : Date.now() + muteMs;
+  await updateUserState(env, userId, { mutedUntil }, state);
+  if (state) state.mutedUntil = mutedUntil;
+  // 低频同步一份到 KV 保回滚（只在触发禁言时写一次）。
+  try {
+    if (mutedUntil === -1) {
+      await env.BOT_DATA.put(`muted:${userId}`, "perm");
+    } else {
+      await env.BOT_DATA.put(`muted:${userId}`, String(mutedUntil), {
+        expirationTtl: Math.ceil(muteMs / 1000) + 60
+      });
+    }
+  } catch {}
 }
 
-async function clearSpamState(userId, env) {
-  await env.BOT_DATA.delete(`spam:${userId}`);
-  await env.BOT_DATA.delete(`muted:${userId}`);
+async function clearSpamState(userId, env, state = null) {
+  await hotDelete(env, `spam:${userId}`);
+  await updateUserState(env, userId, { mutedUntil: 0 }, state);
+  if (state) state.mutedUntil = 0;
+  try {
+    await env.BOT_DATA.delete(`muted:${userId}`);
+  } catch {}
 }
 
 // 记录一条消息并判断是否触发禁言；触发时当场写入禁言状态并清零计数。
-async function recordSpamMessage(userId, env) {
+// 计数时间戳存 D1 hot_kv（spam:<userId>），无 D1 时退回 KV。
+async function recordSpamMessage(userId, env, state = null) {
   const config = await getSpamConfig(env);
   if (!config.enabled) return { enabled: false, count: 0, muted: false };
 
   const now = Date.now();
   const key = `spam:${userId}`;
   let stamps = [];
-  const raw = await env.BOT_DATA.get(key);
+  const raw = await hotGet(env, key);
   if (raw) {
     try {
       const parsed = JSON.parse(raw);
@@ -1214,13 +1799,13 @@ async function recordSpamMessage(userId, env) {
   stamps.push(now);
 
   if (stamps.length >= config.threshold) {
-    await setMute(userId, config.muteMs, env);
-    await env.BOT_DATA.delete(key);
+    await setMute(userId, config.muteMs, env, state);
+    await hotDelete(env, key);
     return { enabled: true, count: stamps.length, muted: true, config };
   }
 
   const ttl = Math.max(60, Math.ceil(config.windowMs / 1000) + 60);
-  await env.BOT_DATA.put(key, JSON.stringify(stamps), { expirationTtl: ttl });
+  await hotPut(env, key, JSON.stringify(stamps), ttl);
   return { enabled: true, count: stamps.length, muted: false, config };
 }
 
@@ -1230,6 +1815,21 @@ async function resolveUserId(target, env) {
 
   const username = value.replace(/^@/, "").toLowerCase();
   if (!/^[a-z0-9_]{5,32}$/i.test(username)) return null;
+
+  // D1 用户名索引优先，再走 KV 索引/旧资料扫描兜底。
+  if (await d1Available(env)) {
+    try {
+      const row = await env.BOT_DB.prepare(
+        "SELECT user_id FROM user_state WHERE username = ? " +
+        "ORDER BY updated_at DESC LIMIT 1"
+      ).bind(username).first();
+      if (row?.user_id && /^\d+$/.test(String(row.user_id))) {
+        return String(row.user_id);
+      }
+    } catch (e) {
+      console.error("resolveUserId D1 failed:", e?.message || String(e));
+    }
+  }
 
   const indexed = await env.BOT_DATA.get(`username:${username}`);
   if (indexed && /^\d+$/.test(indexed)) return indexed;
@@ -1252,6 +1852,7 @@ async function resolveUserId(target, env) {
           const id = String(profile.id || item.name.slice("profile:".length));
           if (/^\d+$/.test(id)) {
             await env.BOT_DATA.put(`username:${username}`, id);
+            await updateUserState(env, id, { profile, username });
             return id;
           }
         }
@@ -1283,17 +1884,19 @@ async function isGroupAdmin(message, env) {
 }
 
 // 消息编辑同步：转发时记录「原消息 <-> 机器人副本」的双向对应关系。
-// Telegram 允许编辑的窗口约 48 小时，对应关系在 KV 存 3 天自动过期。
+// Telegram 允许编辑的窗口约 48 小时，对应关系存 3 天自动过期
+// （D1 hot_kv 优先，无 D1 写 KV，读取 D1 未命中兜底查 KV）。
 // 删除消息 Telegram 不通知机器人，无法同步，能同步的只有编辑。
 const EMAP_TTL_SECONDS = 3 * 24 * 3600;
 
 // Resolve a message being replied to (by its id in fromChatId) to the
 // counterpart copy recorded in emap, or null when there is no mapping
 // (info card, bot message, or a message older than the 3-day emap TTL).
+// emap 存 D1 hot_kv；未命中兜底查 KV（部署前 3 天内的旧映射）。
 async function resolveReplyTarget(env, fromChatId, repliedMessageId) {
   if (!fromChatId || !repliedMessageId) return null;
   try {
-    const raw = await env.BOT_DATA.get(`emap:${fromChatId}:${repliedMessageId}`);
+    const raw = await hotGet(env, `emap:${fromChatId}:${repliedMessageId}`);
     if (!raw) return null;
     const target = JSON.parse(raw);
     if (target && target.c && target.m) return target;
@@ -1305,18 +1908,31 @@ async function resolveReplyTarget(env, fromChatId, repliedMessageId) {
 
 async function linkMessages(env, aChatId, aMessageId, bChatId, bMessageId) {
   if (!aChatId || !aMessageId || !bChatId || !bMessageId) return;
-  const options = { expirationTtl: EMAP_TTL_SECONDS };
+  const expiresAt = Date.now() + EMAP_TTL_SECONDS * 1000;
+  const rows = [
+    [`emap:${aChatId}:${aMessageId}`, JSON.stringify({ c: bChatId, m: bMessageId })],
+    [`emap:${bChatId}:${bMessageId}`, JSON.stringify({ c: aChatId, m: aMessageId })]
+  ];
+  if (await d1Available(env)) {
+    try {
+      await env.BOT_DB.batch(rows.map(([key, value]) =>
+        env.BOT_DB.prepare(
+          "INSERT INTO hot_kv (key, value, expires_at) VALUES (?, ?, ?) " +
+          "ON CONFLICT(key) DO UPDATE SET value = excluded.value, " +
+          "expires_at = excluded.expires_at"
+        ).bind(key, value, expiresAt)));
+      await maybeCleanupHotKv(env);
+      return;
+    } catch (error) {
+      // D1 写失败兜底写 KV，编辑同步不丢。
+      console.error("linkMessages D1 failed, fallback KV:",
+        error?.message || String(error));
+    }
+  }
   try {
-    await env.BOT_DATA.put(
-      `emap:${aChatId}:${aMessageId}`,
-      JSON.stringify({ c: bChatId, m: bMessageId }),
-      options
-    );
-    await env.BOT_DATA.put(
-      `emap:${bChatId}:${bMessageId}`,
-      JSON.stringify({ c: aChatId, m: aMessageId }),
-      options
-    );
+    for (const [key, value] of rows) {
+      await env.BOT_DATA.put(key, value, { expirationTtl: EMAP_TTL_SECONDS });
+    }
   } catch (error) {
     // 对应关系写入失败只影响该条消息的编辑同步，不影响转发本身。
     console.error("linkMessages failed:", error?.message || String(error));
@@ -1346,23 +1962,14 @@ async function handleEditedMessage(edited, env) {
   const botId = Number(String(env.BOT_TOKEN || "").split(":")[0]);
   if (edited.from && botId && edited.from.id === botId) return;
 
-  const emapKey = `emap:${edited.chat.id}:${edited.message_id}`;
-  let raw = await env.BOT_DATA.get(emapKey);
-  if (!raw) {
-    // 对应关系在转发时写入；刚转发完一两秒内就编辑，可能撞上 KV 同步
-    // 延迟，等 2 秒再查一次，避免漏同步。
+  let target = await resolveReplyTarget(env, edited.chat.id, edited.message_id);
+  if (!target) {
+    // 对应关系在转发时写入；刚转发完一两秒内就编辑，KV 兜底路径
+    // 可能撞上同步延迟，等 2 秒再查一次，避免漏同步。
     await new Promise(resolve => setTimeout(resolve, 2000));
-    raw = await env.BOT_DATA.get(emapKey);
+    target = await resolveReplyTarget(env, edited.chat.id, edited.message_id);
   }
-  if (!raw) return;
-
-  let target = null;
-  try {
-    target = JSON.parse(raw);
-  } catch {
-    return;
-  }
-  if (!target || !target.c || !target.m) return;
+  if (!target) return;
 
   try {
     if (typeof edited.text === "string") {
@@ -1625,27 +2232,33 @@ const VERIFY_PAGE_HTML = `<!DOCTYPE html>
 // 扣下的消息按原顺序走正常流程补转发。
 // BotFather 无需任何设置：内联按钮的 web_app 直接打开 Worker 的
 // /verify 页面。答错 3 次与滑块共用 60 秒冷却（vcool:）；题目 5 分钟过期。
-// KV 键：verified:<userId> / vhold:<userId> / vprompt:<userId> / vprompt_msgs:<userId> / vquiz_msgs:<userId> /
-//       vchal:<nonce> / vchal_user:<userId> / vquiz:<userId> / vcool:<userId>
+// 存储键（D1 hot_kv 优先、无 D1 退回 KV 同名键）：vhold:<userId> /
+// vprompt:<userId> / vprompt_msgs:<userId> / vquiz_msgs:<userId> /
+// vchal:<nonce> / vchal_user:<userId> / vquiz:<userId> / vcool:<userId>；
+// verified 标记在 D1 user_state，并低频同步一份 KV verified:<userId>。
 
 let selfOrigin = "";
 
-async function isVerified(userId, env) {
+async function isVerified(userId, env, state = null) {
+  if (state) return Boolean(state.verified);
+  const loaded = await loadUserState(env, userId);
+  if (loaded) return Boolean(loaded.verified);
   return (await env.BOT_DATA.get(`verified:${userId}`)) === "1";
 }
 
-async function holdMessage(message, env) {
+async function holdMessage(message, env, state = null) {
   const userId = String(message.from.id);
   const key = `vhold:${userId}`;
   let list = [];
   try {
-    list = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+    list = JSON.parse((await hotGet(env, key)) || "[]");
   } catch {
     list = [];
   }
   if (Array.isArray(list) && list.length < 5) {
     list.push(message);
-    await env.BOT_DATA.put(key, JSON.stringify(list), { expirationTtl: 86400 });
+    await hotPut(env, key, JSON.stringify(list), 86400);
+    if (state) state.heldRaw = JSON.stringify(list);
   }
 }
 
@@ -1656,7 +2269,7 @@ async function deleteVerifyMessages(userId, env, keys, beforeTs = Infinity) {
   for (const key of keys) {
     let list = [];
     try {
-      list = JSON.parse((await env.BOT_DATA.get(`${key}:${userId}`)) || "[]");
+      list = JSON.parse((await hotGet(env, `${key}:${userId}`)) || "[]");
     } catch {
       list = [];
     }
@@ -1666,10 +2279,10 @@ async function deleteVerifyMessages(userId, env, keys, beforeTs = Infinity) {
       (typeof item.ts !== "number" || item.ts <= beforeTs));
     const remaining = list.filter(item => !targets.includes(item));
     if (remaining.length === 0) {
-      await env.BOT_DATA.delete(`${key}:${userId}`);
+      if (list.length > 0) await hotDelete(env, `${key}:${userId}`);
     } else if (targets.length > 0) {
-      await env.BOT_DATA.put(`${key}:${userId}`, JSON.stringify(remaining),
-        { expirationTtl: 7 * 24 * 3600 });
+      await hotPut(env, `${key}:${userId}`, JSON.stringify(remaining),
+        7 * 24 * 3600);
     }
     for (const item of targets) {
       try {
@@ -1687,10 +2300,10 @@ async function sendVerifyPrompt(message, env, force = false) {
   const userId = String(message.from.id);
   const now = Date.now();
   if (!force) {
-    const last = Number((await env.BOT_DATA.get(`vprompt:${userId}`)) || 0);
+    const last = Number((await hotGet(env, `vprompt:${userId}`)) || 0);
     if (now - last < 10 * 60 * 1000) return;
   }
-  await env.BOT_DATA.put(`vprompt:${userId}`, String(now), { expirationTtl: 3600 });
+  await hotPut(env, `vprompt:${userId}`, String(now), 3600);
   const keyboard = {
     inline_keyboard: [[
       ...(selfOrigin
@@ -1713,17 +2326,19 @@ async function sendVerifyPrompt(message, env, force = false) {
     reply_markup: keyboard
   }, env);
   if (sent && sent.message_id) {
-    await env.BOT_DATA.put(`vprompt_msgs:${userId}`,
+    await hotPut(env, `vprompt_msgs:${userId}`,
       JSON.stringify([{ chat_id: message.chat.id, message_id: sent.message_id, ts: Date.now() }]),
-      { expirationTtl: 7 * 24 * 3600 });
+      7 * 24 * 3600);
   }
 }
 
-async function replayHeldMessages(userId, env) {
+async function replayHeldMessages(userId, env, state = null) {
   const key = `vhold:${userId}`;
+  const raw = state && state.heldRaw !== undefined
+    ? state.heldRaw : await hotGet(env, key);
   let list = [];
   try {
-    list = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+    list = JSON.parse(raw || "[]");
   } catch {
     list = [];
   }
@@ -1736,7 +2351,7 @@ async function replayHeldMessages(userId, env) {
     if (held && held.from && held.chat) {
       // 逐条隔离：一条补转发失败不能连累后面几条一起丢。
       try {
-        await processUserMessage(held, env, { skipAck: true });
+        await processUserMessage(held, env, { skipAck: true, state });
         doneIds.add(held.message_id);
       } catch (e) {
         console.error("replay held message failed", userId, e && e.message);
@@ -1747,23 +2362,24 @@ async function replayHeldMessages(userId, env) {
   }
   if (doneIds.size === 0) return;
   // 重新读取当前扣留列表再删已成功的：回放期间新扣下的消息
-  // （如验证标记 KV 同步延迟导致的重复扣留）不能被误删。
+  // 不能被误删。
   let current = [];
   try {
-    current = JSON.parse((await env.BOT_DATA.get(key)) || "[]");
+    current = JSON.parse((await hotGet(env, key)) || "[]");
   } catch {
     current = [];
   }
   if (!Array.isArray(current)) current = [];
   const remaining = current.filter(m => !doneIds.has(m && m.message_id));
   if (remaining.length === 0) {
-    await env.BOT_DATA.delete(key);
+    await hotDelete(env, key);
+    if (state) state.heldRaw = null;
   } else if (remaining.length !== current.length) {
-    await env.BOT_DATA.put(key, JSON.stringify(remaining), { expirationTtl: 86400 });
+    await hotPut(env, key, JSON.stringify(remaining), 86400);
+    if (state) state.heldRaw = JSON.stringify(remaining);
   }
 }
 
-// Telegram Web App initData 签名校验（HMAC-SHA256，密钥由 BOT_TOKEN 派生）。
 async function validateInitData(initData, botToken) {
   try {
     const params = new URLSearchParams(initData);
@@ -2011,15 +2627,15 @@ function makeQuizQuestion() {
 }
 
 async function sliderFailTotal(userId, env) {
-  return Number((await env.BOT_DATA.get(`vfail:${userId}`)) || 0);
+  return Number((await hotGet(env, `vfail:${userId}`)) || 0);
 }
 
 // 验证通过的统一收尾（滑块与答题共用）：删验证提示消息、打标、
 // 清失败计数、发确认、补转发扣下的消息；封禁用户只清扣留并提示。
 // 已验证过再走进来（旧按钮重复点）只删提示，不重复发通过通知。
-async function completeVerification(userId, env, ctx, extraMsgs = []) {
+async function completeVerification(userId, env, ctx, extraMsgs = [], state = null) {
   const passTs = Date.now();
-  // 已知 ID 的验证消息（如刚答对的那道题）直接删，不依赖 KV 记录。
+  // 已知 ID 的验证消息（如刚答对的那道题）直接删，不依赖存储记录。
   for (const item of extraMsgs) {
     if (!item || !item.chat_id || !item.message_id) continue;
     try {
@@ -2027,7 +2643,7 @@ async function completeVerification(userId, env, ctx, extraMsgs = []) {
     } catch {}
   }
   await deleteVerifyPrompts(userId, env, passTs);
-  // KV 是最终一致的：刚写入的题目/提示记录可能还没同步到本次读取，
+  // 刚写入的题目/提示记录在 KV 兜底路径可能还没同步到本次读取，
   // 当场删不到。后台延迟重试几轮，只删通过时刻之前发出的验证消息，
   // 不会误删下一轮验证的新消息。
   if (ctx && typeof ctx.waitUntil === "function") {
@@ -2042,12 +2658,14 @@ async function completeVerification(userId, env, ctx, extraMsgs = []) {
       }
     })());
   }
-  await env.BOT_DATA.delete(`vprompt:${userId}`);
-  if (await isVerified(userId, env)) return;
-  await env.BOT_DATA.put(`verified:${userId}`, "1");
-  await env.BOT_DATA.delete(`vfail:${userId}`);
-  if (await isBanned(userId, env)) {
-    await env.BOT_DATA.delete(`vhold:${userId}`);
+  await hotDelete(env, `vprompt:${userId}`);
+  if (!state) state = await loadUserState(env, userId);
+  if (await isVerified(userId, env, state)) return;
+  await markVerified(env, userId, state);
+  await hotDelete(env, `vfail:${userId}`);
+  if (await isBanned(userId, env, state)) {
+    await hotDelete(env, `vhold:${userId}`);
+    if (state) state.heldRaw = null;
     await tg("sendMessage", {
       chat_id: Number(userId),
       text: "你目前无法向此机器人发送消息。"
@@ -2057,11 +2675,13 @@ async function completeVerification(userId, env, ctx, extraMsgs = []) {
   // 先补转发再发通知：旧顺序先通知后补发，补发失败时用户已被告知
   // 「已转给管理员」而消息实际卡死（2026-12-02 实测）。补发后仍有
   // 残留时改用如实文案，残留会在用户下次发消息时自愈补发。
-  await replayHeldMessages(userId, env);
+  await replayHeldMessages(userId, env, state);
   // 回放中触发自动封禁：封禁提醒已按静默设置处理，这里不再发
   // 「验证通过、消息已转发」的成功通知。
-  if (await isBanned(userId, env)) return;
-  const stillHeld = await env.BOT_DATA.get(`vhold:${userId}`);
+  const fresh = await loadUserState(env, userId);
+  if (fresh ? fresh.banned : await isBanned(userId, env)) return;
+  const stillHeld = state && state.heldRaw !== undefined
+    ? state.heldRaw : await hotGet(env, `vhold:${userId}`);
   await tg("sendMessage", {
     chat_id: Number(userId),
     text: stillHeld
@@ -2078,12 +2698,12 @@ async function completeVerification(userId, env, ctx, extraMsgs = []) {
 async function sendChatQuiz(userId, chatId, env) {
   let fails = 0;
   try {
-    const existing = JSON.parse((await env.BOT_DATA.get(`vquiz:${userId}`)) || "null");
+    const existing = JSON.parse((await hotGet(env, `vquiz:${userId}`)) || "null");
     if (existing && typeof existing.fails === "number") fails = existing.fails;
   } catch {}
   const question = makeQuizQuestion();
   const record = { correct: question.correct, fails, exp: Date.now() + 5 * 60 * 1000 };
-  await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(record), { expirationTtl: 360 });
+  await hotPut(env, `vquiz:${userId}`, JSON.stringify(record), 360);
   // 发新题前先删旧题，聊天里只留一道题；新题 ID 记录下来，
   // 验证通过时与提示消息一起删除。
   await deleteVerifyMessages(userId, env, ["vquiz_msgs"]);
@@ -2095,9 +2715,9 @@ async function sendChatQuiz(userId, chatId, env) {
     }
   }, env);
   if (sent && sent.message_id) {
-    await env.BOT_DATA.put(`vquiz_msgs:${userId}`,
+    await hotPut(env, `vquiz_msgs:${userId}`,
       JSON.stringify([{ chat_id: chatId, message_id: sent.message_id, ts: Date.now() }]),
-      { expirationTtl: 7 * 24 * 3600 });
+      7 * 24 * 3600);
   }
 }
 
@@ -2107,11 +2727,12 @@ async function handleVerifyToQuiz(request, env) {
   const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
   if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   const userId = String(user.id);
-  if (await isVerified(userId, env)) return Response.json({ ok: true, already: true });
-  if (await isBanned(userId, env)) {
+  const state = await loadUserState(env, userId);
+  if (await isVerified(userId, env, state)) return Response.json({ ok: true, already: true });
+  if (await isBanned(userId, env, state)) {
     return Response.json({ ok: false, error: "banned" }, { status: 403 });
   }
-  const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+  const cooldownUntil = Number((await hotGet(env, `vcool:${userId}`)) || 0);
   if (Date.now() < cooldownUntil) {
     return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
   }
@@ -2167,6 +2788,7 @@ async function handleCallbackQuery(query, env, ctx) {
       return;
     }
     await env.BOT_DATA.put("config:antispam_level", level);
+    invalidateConfig(env, "antispam_level");
     await answer(`拦截强度已切换为：${antispamLevelLabel(level)}`);
     const panel = await buildAntispamPanel(env);
     if (messageId) {
@@ -2207,6 +2829,7 @@ async function handleCallbackQuery(query, env, ctx) {
       toast = `已启用「${group.label}」，加入 ${added.length} 个词`;
     }
     await env.BOT_DATA.put("config:blocked_words", JSON.stringify(next));
+    invalidateConfig(env, "blocked_words");
     await answer(toast);
     const panel = await buildAntispamPanel(env);
     if (messageId) {
@@ -2240,8 +2863,7 @@ async function handleCallbackQuery(query, env, ctx) {
       await answer("解封申请未通过，无法再申请。");
       return;
     }
-    await env.BOT_DATA.put(`appeal_state:${userId}`, "await_slider",
-      { expirationTtl: 3600 });
+    await setAppealState(env, userId, "await_slider");
     await answer();
     await tg("sendMessage", {
       chat_id: chat.id,
@@ -2270,7 +2892,7 @@ async function handleCallbackQuery(query, env, ctx) {
     appeal.status = approved ? "approved" : "rejected";
     appeal.decidedAt = Date.now();
     await saveAppeal(targetId, appeal, env);
-    await env.BOT_DATA.delete(`appeal_state:${targetId}`);
+    await setAppealState(env, targetId, null);
     if (approved) await unbanUser(targetId, env);
     await answer(approved ? "已通过解封。" : "已驳回，继续封禁。");
     if (messageId && query.message?.text) {
@@ -2298,7 +2920,8 @@ async function handleCallbackQuery(query, env, ctx) {
     await answer();
     return;
   }
-  if (await isVerified(userId, env)) {
+  const state = await loadUserState(env, userId);
+  if (await isVerified(userId, env, state)) {
     await answer("你已经验证过了，可以直接发消息。");
     // 残留的验证消息（提示/旧题目）顺手删掉，不留重复验证入口。
     if ((data === "vnet" || data.startsWith("vq:")) && messageId) {
@@ -2309,12 +2932,12 @@ async function handleCallbackQuery(query, env, ctx) {
     }
     return;
   }
-  if (await isBanned(userId, env)) {
+  if (await isBanned(userId, env, state)) {
     await answer("你目前无法使用此机器人。");
     return;
   }
   if (data === "vnet") {
-    const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+    const cooldownUntil = Number((await hotGet(env, `vcool:${userId}`)) || 0);
     if (Date.now() < cooldownUntil) {
       await answer("错误次数过多，请 1 分钟后再试。");
       return;
@@ -2325,28 +2948,28 @@ async function handleCallbackQuery(query, env, ctx) {
   }
   if (data.startsWith("vq:")) {
     const choice = Number(data.slice(3));
-    const raw = await env.BOT_DATA.get(`vquiz:${userId}`);
+    const raw = await hotGet(env, `vquiz:${userId}`);
     if (!raw) {
       await answer("题目已过期，请重新点验证按钮。");
       return;
     }
     const record = JSON.parse(raw);
     if (Date.now() > record.exp) {
-      await env.BOT_DATA.delete(`vquiz:${userId}`);
+      await hotDelete(env, `vquiz:${userId}`);
       await answer("题目已过期，请重新点验证按钮。");
       return;
     }
     if (choice === record.correct) {
-      await env.BOT_DATA.delete(`vquiz:${userId}`);
+      await hotDelete(env, `vquiz:${userId}`);
       await answer("✅ 答对了！");
       await completeVerification(userId, env, ctx,
-        messageId ? [{ chat_id: chat.id, message_id: messageId }] : []);
+        messageId ? [{ chat_id: chat.id, message_id: messageId }] : [], state);
       return;
     }
     record.fails += 1;
     if (record.fails >= 3) {
-      await env.BOT_DATA.delete(`vquiz:${userId}`);
-      await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
+      await hotDelete(env, `vquiz:${userId}`);
+      await hotPut(env, `vcool:${userId}`, String(Date.now() + 60 * 1000), 120);
       await answer("答错次数过多，请 1 分钟后再试。");
       if (messageId) {
         try {
@@ -2361,7 +2984,7 @@ async function handleCallbackQuery(query, env, ctx) {
     }
     const question = makeQuizQuestion();
     const next = { correct: question.correct, fails: record.fails, exp: record.exp };
-    await env.BOT_DATA.put(`vquiz:${userId}`, JSON.stringify(next), { expirationTtl: 360 });
+    await hotPut(env, `vquiz:${userId}`, JSON.stringify(next), 360);
     await answer("答错了，换一题再试。");
     if (messageId) {
       try {
@@ -2385,19 +3008,20 @@ async function handleVerifyChallenge(request, env) {
   const user = body?.initData ? await validateInitData(body.initData, env.BOT_TOKEN) : null;
   if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   const userId = String(user.id);
-  if (await isBanned(userId, env)) {
+  const state = await loadUserState(env, userId);
+  if (await isBanned(userId, env, state)) {
     // 反广告申诉人就是被封状态，滑动验证是申诉前置步骤，放行拿题。
-    const appealState = await env.BOT_DATA.get(`appeal_state:${userId}`);
+    const appealState = await getAppealState(env, userId, state);
     if (appealState !== "await_slider") {
       return Response.json({ ok: false, error: "banned" }, { status: 403 });
     }
   }
-  const cooldownUntil = Number((await env.BOT_DATA.get(`vcool:${userId}`)) || 0);
+  const cooldownUntil = Number((await hotGet(env, `vcool:${userId}`)) || 0);
   if (Date.now() < cooldownUntil) {
     return Response.json({ ok: false, error: "cooldown" }, { status: 429 });
   }
-  const oldNonce = await env.BOT_DATA.get(`vchal_user:${userId}`);
-  if (oldNonce) await env.BOT_DATA.delete(`vchal:${oldNonce}`);
+  const oldNonce = await hotGet(env, `vchal_user:${userId}`);
+  if (oldNonce) await hotDelete(env, `vchal:${oldNonce}`);
   const nonce = [...crypto.getRandomValues(new Uint8Array(16))]
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
@@ -2411,8 +3035,8 @@ async function handleVerifyChallenge(request, env) {
     fails: 0,
     createdAt: Date.now()
   };
-  await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
-  await env.BOT_DATA.put(`vchal_user:${userId}`, nonce, { expirationTtl: 360 });
+  await hotPut(env, `vchal:${nonce}`, JSON.stringify(record), 360);
+  await hotPut(env, `vchal_user:${userId}`, nonce, 360);
   // 只下发拼图块的纵向位置（gy），横向缺口坐标 gx 只存服务端。
   const failsTotal = await sliderFailTotal(userId, env);
   return Response.json({ ok: true, nonce, w: PUZZLE_W, h: PUZZLE_H, piece: PIECE_SIZE, py: gy, failsTotal });
@@ -2421,7 +3045,7 @@ async function handleVerifyChallenge(request, env) {
 async function handleVerifyImg(url, env) {
   const nonce = url.searchParams.get("nonce") || "";
   const part = url.searchParams.get("part");
-  const raw = nonce ? await env.BOT_DATA.get(`vchal:${nonce}`) : null;
+  const raw = nonce ? await hotGet(env, `vchal:${nonce}`) : null;
   if (!raw) return new Response("Not found", { status: 404 });
   const record = JSON.parse(raw);
   if (Date.now() > record.exp) return new Response("Gone", { status: 410 });
@@ -2444,7 +3068,7 @@ async function handleVerifySubmit(request, env, ctx) {
   if (!user) return Response.json({ ok: false, error: "unauthorized" }, { status: 401 });
   const userId = String(user.id);
   const nonce = String(body?.nonce || "");
-  const raw = nonce ? await env.BOT_DATA.get(`vchal:${nonce}`) : null;
+  const raw = nonce ? await hotGet(env, `vchal:${nonce}`) : null;
   if (!raw) return Response.json({ ok: false, error: "expired" });
   const record = JSON.parse(raw);
   if (record.userId !== userId || Date.now() > record.exp) {
@@ -2456,24 +3080,24 @@ async function handleVerifySubmit(request, env, ctx) {
   if (!passed) {
     record.fails += 1;
     const failsTotal = (await sliderFailTotal(userId, env)) + 1;
-    await env.BOT_DATA.put(`vfail:${userId}`, String(failsTotal), { expirationTtl: 3600 });
+    await hotPut(env, `vfail:${userId}`, String(failsTotal), 3600);
     if (record.fails >= 3) {
-      await env.BOT_DATA.delete(`vchal:${nonce}`);
-      await env.BOT_DATA.delete(`vchal_user:${userId}`);
-      await env.BOT_DATA.put(`vcool:${userId}`, String(Date.now() + 60 * 1000), { expirationTtl: 120 });
+      await hotDelete(env, `vchal:${nonce}`);
+      await hotDelete(env, `vchal_user:${userId}`);
+      await hotPut(env, `vcool:${userId}`, String(Date.now() + 60 * 1000), 120);
       return Response.json({ ok: false, error: "locked", failsTotal });
     }
-    await env.BOT_DATA.put(`vchal:${nonce}`, JSON.stringify(record), { expirationTtl: 360 });
+    await hotPut(env, `vchal:${nonce}`, JSON.stringify(record), 360);
     return Response.json({ ok: false, error: "wrong", fails: record.fails, failsTotal });
   }
-  await env.BOT_DATA.delete(`vchal:${nonce}`);
-  await env.BOT_DATA.delete(`vchal_user:${userId}`);
+  await hotDelete(env, `vchal:${nonce}`);
+  await hotDelete(env, `vchal_user:${userId}`);
+  const state = await loadUserState(env, userId);
   // 申诉滑动验证通过：推进到提交说明一步，不走普通验证收尾
   // （普通收尾对封禁用户只会回一句无法发送）。
-  if ((await env.BOT_DATA.get(`appeal_state:${userId}`)) === "await_slider") {
-    await env.BOT_DATA.put(`appeal_state:${userId}`, "await_text",
-      { expirationTtl: 3600 });
-    await env.BOT_DATA.put(`verified:${userId}`, "1");
+  if ((await getAppealState(env, userId, state)) === "await_slider") {
+    await setAppealState(env, userId, "await_text", state);
+    await markVerified(env, userId, state);
     await deleteVerifyPrompts(userId, env);
     await tg("sendMessage", {
       chat_id: Number(userId),
@@ -2481,7 +3105,7 @@ async function handleVerifySubmit(request, env, ctx) {
     }, env);
     return Response.json({ ok: true });
   }
-  await completeVerification(userId, env, ctx);
+  await completeVerification(userId, env, ctx, [], state);
   return Response.json({ ok: true });
 }
 
@@ -2490,12 +3114,13 @@ async function handleVerifySubmit(request, env, ctx) {
 async function processUserMessage(message, env, opts = {}) {
   const userId = String(message.from.id);
   const adminId = adminChatId(env);
+  const state = opts.state || await loadUserState(env, userId);
 
   // 已封禁直接丢弃：验证回放时前一条触发自动封禁，后面的扣留
-  // 消息不能再被转发进管理群。
-  if (await isBanned(userId, env)) return;
+  // 消息不能再被转发进管理群（state 共享，banUser 会同步标记）。
+  if (await isBanned(userId, env, state)) return;
 
-  const saved = await saveProfile(message.from, env);
+  const saved = await saveProfile(message.from, env, state);
   const text = message.text || message.caption || "";
   const blocked = await containsBlockedWord(text, env);
 
@@ -2507,10 +3132,10 @@ async function processUserMessage(message, env, opts = {}) {
       reason: `命中屏蔽词「${blocked}」`,
       text,
       source: "autoban"
-    }, env);
+    }, env, state);
     if (await getSilentBanEnabled(env)) return;
 
-    const threadId = await getTopicForUser(userId, message.from, env);
+    const threadId = await getTopicForUser(userId, message.from, env, state);
     await tg("sendMessage", {
       chat_id: message.chat.id,
       text: "你的消息命中屏蔽规则，已被系统自动封禁。"
@@ -2525,17 +3150,17 @@ async function processUserMessage(message, env, opts = {}) {
           `用户 ID：${userId}`,
           `查看原文：/banned ${userId}`
         ].join("\n")
-      }, env)
+      }, env), state
     );
     return;
   }
 
-  let threadId = await getTopicForUser(userId, message.from, env);
+  let threadId = await getTopicForUser(userId, message.from, env, state);
 
   if (!saved.isNew && saved.changed) {
     // 资料更新卡片：话题失效则重建后重发。
     const r = await withTopicRetry(userId, message.from, env, threadId, tid =>
-      updateTopicProfile(userId, saved.profile, tid, env)
+      updateTopicProfile(userId, saved.profile, tid, env), state
     );
     threadId = r.threadId;
   }
@@ -2544,7 +3169,7 @@ async function processUserMessage(message, env, opts = {}) {
   // 它们是同一批旧消息，不能在回放瞬间被压成刷屏）。触发禁言时
   // 本条不转发，并通知用户本人和其话题。
   if (!opts.skipAck) {
-    const spam = await recordSpamMessage(userId, env);
+    const spam = await recordSpamMessage(userId, env, state);
     if (spam.muted) {
       await tg("sendMessage", {
         chat_id: message.chat.id,
@@ -2563,7 +3188,7 @@ async function processUserMessage(message, env, opts = {}) {
             `用户 ID：${userId}`,
             "解除：/spam_reset 用户ID"
           ].join("\n")
-        }, env)
+        }, env), state
       );
       threadId = r.threadId;
       return;
@@ -2591,7 +3216,7 @@ async function processUserMessage(message, env, opts = {}) {
     };
     if (replyToTopicMessageId) body.reply_to_message_id = replyToTopicMessageId;
     return tg("copyMessage", body, env);
-  });
+  }, state);
   if (forward.closed) {
     // 话题已被管理员关闭：不重建、不转发，告诉用户会话已关闭。
     await tg("sendMessage", {
@@ -2604,9 +3229,12 @@ async function processUserMessage(message, env, opts = {}) {
   const copied = forward.result;
 
   // 宽松档单平台标记提醒（只提醒不封禁），发一次就清标记。
-  const warnRaw = await env.BOT_DATA.get(`aswarn:${userId}`);
+  // 标记随 loadUserState 一次查回，不再每条消息单独读。
+  const warnRaw = state && state.aswarnRaw !== undefined
+    ? state.aswarnRaw : await hotGet(env, `aswarn:${userId}`);
   if (warnRaw) {
-    await env.BOT_DATA.delete(`aswarn:${userId}`);
+    await hotDelete(env, `aswarn:${userId}`);
+    if (state) state.aswarnRaw = null;
     let warnPlatforms = [];
     try { warnPlatforms = JSON.parse(warnRaw); } catch {}
     try {
@@ -2673,7 +3301,8 @@ async function handleMessage(message, env, ctx) {
     const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
     if (privateCommand === "/start") {
       // 未验证用户发 /start：直接给验证提示（验证一次，之后免验证）。
-      if (privateCommand === "/start" && !(await isVerified(userId, env))) {
+      const state = await loadUserState(env, userId);
+      if (!(await isVerified(userId, env, state))) {
         await sendVerifyPrompt(message, env, true);
         return;
       }
@@ -2697,9 +3326,13 @@ async function handleMessage(message, env, ctx) {
     }
   }
 
+  // 一次查询拿到用户全部状态，后续判定与转发全程传递，
+  // 不再逐项读 KV（无 D1 时 state 为 null，走原 KV 判定）。
+  const state = await loadUserState(env, userId);
+
   // 话题已关闭（= 封禁）：只回一句提醒，不转发、不重建。
   // 放在封禁判断前面，关话题的用户收到的是会话已关闭的提醒。
-  if ((await env.BOT_DATA.get(`topic_closed:${userId}`)) === "1") {
+  if (await isTopicClosed(userId, env, state)) {
     await tg("sendMessage", {
       chat_id: message.chat.id,
       text: "该会话已被管理员关闭，你目前无法发送消息。"
@@ -2710,15 +3343,15 @@ async function handleMessage(message, env, ctx) {
   // 解封申诉说明捕获：滑动验证已通过、正在等说明时，
   // 用户发的文字就是申诉说明，转发管理群等管理员按钮审核。
   if (message.text &&
-      (await env.BOT_DATA.get(`appeal_state:${userId}`)) === "await_text") {
+      (await getAppealState(env, userId, state)) === "await_text") {
     const explanation = message.text.trim().slice(0, 1000);
     const info = await getBanInfo(userId, env);
     const platforms = (info?.reason || "").match(/（(.+)）/)?.[1] || "";
     await saveAppeal(userId, {
       status: "pending", platforms, explanation, createdAt: Date.now()
     }, env);
-    await env.BOT_DATA.delete(`appeal_state:${userId}`);
-    await saveProfile(message.from, env);
+    await setAppealState(env, userId, null, state);
+    await saveProfile(message.from, env, state);
     await tg("sendMessage", {
       chat_id: adminId,
       text: [
@@ -2746,14 +3379,13 @@ async function handleMessage(message, env, ctx) {
     return;
   }
 
-  if (await isBanned(userId, env)) {
+  if (await isBanned(userId, env, state)) {
     const info = await getBanInfo(userId, env);
     if (info?.source === "antispam") {
       // 反广告封禁：回原因 + 申诉入口，10 分钟内不重复发。
-      const last = Number((await env.BOT_DATA.get(`asnotice:${userId}`)) || 0);
+      const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
       if (Date.now() - last >= 10 * 60 * 1000) {
-        await env.BOT_DATA.put(`asnotice:${userId}`, String(Date.now()),
-          { expirationTtl: 3600 });
+        await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
         const platforms = (info.reason || "").match(/（(.+)）/)?.[1]
           ?.split("、") || [];
         await sendAntispamBanNotice(message.chat.id, userId, platforms, env);
@@ -2773,43 +3405,47 @@ async function handleMessage(message, env, ctx) {
   {
     const level = await getAntispamLevel(env);
     if (level !== "off") {
-      verifiedKnown = await isVerified(userId, env);
+      verifiedKnown = await isVerified(userId, env, state);
     }
     if (level !== "off" && (level === "strict" || !verifiedKnown)) {
-      const verdict = await evaluateAntispam(userId, env);
+      const verdict = await evaluateAntispam(userId, env, state);
       if (verdict.action === "ban") {
-        await antispamBan(message, verdict.platforms, env);
+        await antispamBan(message, verdict.platforms, env, state);
         return;
       }
       if (verdict.action === "warn") {
-        await env.BOT_DATA.put(`aswarn:${userId}`,
-          JSON.stringify(verdict.platforms), { expirationTtl: 86400 });
+        const warnRaw = JSON.stringify(verdict.platforms);
+        await hotPut(env, `aswarn:${userId}`, warnRaw, 86400);
+        if (state) state.aswarnRaw = warnRaw;
       }
     }
   }
 
   // 刷屏禁言中：消息静默丢弃（不转发、不回复，避免越回越刷）。
-  if (await isMuted(userId, env)) {
+  if (await isMuted(userId, env, state)) {
     return;
   }
 
   // 真人验证闸门：未验证（新老用户一视同仁）的消息先扣下，只发验证
   // 提示；通过验证后由回放逻辑走 processUserMessage 补转发。
-  if (!(verifiedKnown ?? await isVerified(userId, env))) {
-    await holdMessage(message, env);
+  if (!(verifiedKnown ?? await isVerified(userId, env, state))) {
+    await holdMessage(message, env, state);
     await sendVerifyPrompt(message, env);
     return;
   }
 
   // 自愈补发：扣留区有残留时先按原顺序补转发再处理本条。残留来源：
-  // 回放中途失败、验证标记 KV 同步延迟导致刚通过验证的消息又被扣下。
-  try {
-    await replayHeldMessages(userId, env);
-  } catch (e) {
-    console.error("self-heal replay failed", userId, e && e.message);
+  // 回放中途失败、验证标记同步延迟导致刚通过验证的消息又被扣下。
+  // D1 模式下扣留内容随 loadUserState 一次查回，无残留零额外查询。
+  if (!state || state.heldRaw) {
+    try {
+      await replayHeldMessages(userId, env, state);
+    } catch (e) {
+      console.error("self-heal replay failed", userId, e && e.message);
+    }
   }
 
-  await processUserMessage(message, env, { ctx });
+  await processUserMessage(message, env, { ctx, state });
 }
 
 // 话题关闭/解锁事件：关闭话题 = /ban，解锁话题 = /unban。
@@ -2823,7 +3459,7 @@ async function handleTopicCloseEvent(message, env) {
   let userId = null;
   const threadId = message.message_thread_id;
   if (threadId) {
-    userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
+    userId = await getTopicUser(env, threadId);
   }
   if (!userId) {
     // 兜底：从话题名里取用户 ID（话题名格式是“昵称 · 用户ID”）。
@@ -2834,6 +3470,7 @@ async function handleTopicCloseEvent(message, env) {
   if (!userId) return true;
   if (closed) {
     await env.BOT_DATA.put(`topic_closed:${userId}`, "1");
+    await updateUserState(env, userId, { topicClosed: true });
     // 关话题 = 封禁：写入封禁名单并记录原因。已因自动封禁/
     // 手动封禁在名单里的保留原记录，不被关话题覆盖。
     if (!(await isBanned(userId, env))) {
@@ -2846,12 +3483,14 @@ async function handleTopicCloseEvent(message, env) {
     console.warn(`[topic] closed for user ${userId}, thread ${threadId}`);
   } else {
     await env.BOT_DATA.delete(`topic_closed:${userId}`);
+    await updateUserState(env, userId, { topicClosed: false });
     // 解锁话题 = 解除封禁，但只解除关话题带来的那次封禁；
     // 自动封禁/手动封禁的记录不因重开话题被清掉。
     const info = await getBanInfo(userId, env);
     if (info?.source === "topic_close") {
       await env.BOT_DATA.delete(`ban:${userId}`);
       await env.BOT_DATA.delete(`ban_info:${userId}`);
+      await updateUserState(env, userId, { banned: false });
     }
     console.warn(`[topic] reopened for user ${userId}, thread ${threadId}`);
   }
@@ -2872,7 +3511,7 @@ async function handleAdminMessage(message, env) {
   // 普通消息仅在用户专属话题内转发，General 的普通聊天不转发。
   if (!threadId || !message.message_id) return;
 
-  const userId = await env.BOT_DATA.get(`topic_user:${threadId}`);
+  const userId = await getTopicUser(env, threadId);
   if (!userId) return;
 
   // 管理员在话题里引用了某条消息时，把它解析成用户侧对应的消息 id，
@@ -2937,7 +3576,7 @@ async function handleAdminCommand(message, text, env) {
 
   // 用户专属话题存在 topic_user 映射；General 通常没有。
   const topicUserId = threadId
-    ? await env.BOT_DATA.get(`topic_user:${threadId}`)
+    ? await getTopicUser(env, threadId)
     : null;
 
   if (command === "/start" || command === "/help") {
@@ -2976,7 +3615,7 @@ async function handleAdminCommand(message, text, env) {
     };
 
     const [userCount, banCount, words, filterEnabled, silentBanEnabled, spam, antispamLevel] = await Promise.all([
-      countKeys("profile:"),
+      countRegisteredUsers(env),
       countKeys("ban:"),
       getWords(env),
       getFilterEnabled(env),
@@ -3030,17 +3669,14 @@ async function handleAdminCommand(message, text, env) {
         text: message.reply_to_message?.text || message.reply_to_message?.caption || "",
         source: "manual"
       }, env);
-      const profileRaw = await env.BOT_DATA.get(`profile:${targetId}`);
+      const profile = await getProfile(env, targetId);
       let label = `用户 ID：${targetId}`;
-      if (profileRaw) {
-        try {
-          const profile = JSON.parse(profileRaw);
-          label = [
-            `昵称：${profile.display || "未设置"}`,
-            `用户名：${profile.username ? "@" + profile.username : "未设置"}`,
-            `用户 ID：${targetId}`
-          ].join("\n");
-        } catch {}
+      if (profile) {
+        label = [
+          `昵称：${profile.display || "未设置"}`,
+          `用户名：${profile.username ? "@" + profile.username : "未设置"}`,
+          `用户 ID：${targetId}`
+        ].join("\n");
       }
       await reply(`🚫 已封禁用户\n${label}`);
     } else {
@@ -3073,13 +3709,10 @@ async function handleAdminCommand(message, text, env) {
     const info = await getBanInfo(targetId, env);
     let nickname = "未设置";
     let username = "未设置";
-    const profileRaw = await env.BOT_DATA.get(`profile:${targetId}`);
-    if (profileRaw) {
-      try {
-        const profile = JSON.parse(profileRaw);
-        nickname = profile.display || "未设置";
-        username = profile.username ? "@" + profile.username : "未设置";
-      } catch {}
+    const profile = await getProfile(env, targetId);
+    if (profile) {
+      nickname = profile.display || "未设置";
+      username = profile.username ? "@" + profile.username : "未设置";
     }
     const original = info?.text
       ? (info.text.length > 1000 ? info.text.slice(0, 1000) + "…" : info.text)
@@ -3123,6 +3756,7 @@ async function handleAdminCommand(message, text, env) {
     if (!words.some(word => String(word).toLowerCase() === arg.toLowerCase())) {
       words.push(arg);
       await env.BOT_DATA.put("config:blocked_words", JSON.stringify(words));
+      invalidateConfig(env, "blocked_words");
       await reply(`✅ 已添加屏蔽词：${arg}`);
     } else {
       await reply(`屏蔽词已存在：${arg}`);
@@ -3139,6 +3773,7 @@ async function handleAdminCommand(message, text, env) {
       word => String(word).toLowerCase() !== arg.toLowerCase()
     );
     await env.BOT_DATA.put("config:blocked_words", JSON.stringify(words));
+    invalidateConfig(env, "blocked_words");
     await reply(`✅ 已删除屏蔽词：${arg}`);
     return true;
   }
@@ -3153,12 +3788,14 @@ async function handleAdminCommand(message, text, env) {
 
   if (command === "/filter_on") {
     await env.BOT_DATA.put("config:filter_enabled", "1");
+    invalidateConfig(env, "filter_enabled");
     await reply("✅ 关键词过滤已开启。");
     return true;
   }
 
   if (command === "/filter_off") {
     await env.BOT_DATA.put("config:filter_enabled", "0");
+    invalidateConfig(env, "filter_enabled");
     await reply("⏸ 关键词过滤已关闭。");
     return true;
   }

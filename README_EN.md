@@ -34,12 +34,12 @@ No server needed; the Cloudflare free plan is enough.
 ## Architecture
 
 ```
-User ──private chat──► Bot (Cloudflare Worker + KV)──► Admin group · per-user topic
+User ──private chat──► Bot (Cloudflare Worker + KV + D1)──► Admin group · per-user topic
 Admin replies in a topic ──► Bot ──► sent back to the user as-is
 ```
 
-- All logic lives in a single `worker.js`; message mappings, user profiles, ban lists and settings are stored in Cloudflare KV.
-- Anti-spam query cache and unban appeals prefer a D1 database (binding name `BOT_DB`; tables are created automatically on first use). Without a D1 binding they fall back to KV with identical behavior. Binding D1 is recommended on the free plan: KV has a tight daily write limit, D1 is far roomier.
+- All logic lives in a single `worker.js`. Low-frequency data — settings, blocked words, the ban list — is stored in Cloudflare KV.
+- High-frequency chat data (dedup records, message mappings, user profiles and state, spam counters, verification temp state), plus the anti-spam query cache and unban appeals, prefer a D1 database (binding name `BOT_DB`; tables are created automatically on first use, and existing user data is backfilled from KV on each user's first message). Without a D1 binding everything falls back to KV with identical behavior. Binding D1 is strongly recommended on the free plan: KV allows 1,000 writes/day while D1 allows 100k row writes/day, and with D1 bound normal chatting uses almost zero KV reads/writes.
 - The bot is an admin of the admin group, so it receives all messages in the group (admin status is not limited by BotFather privacy mode).
 - The human verification page is served by the Worker itself (`/verify`) and opened with an inline Web App button in the message — **no Mini App needs to be enabled in BotFather**, and no extra keys or services are required.
 
@@ -73,7 +73,7 @@ You need:
 Fork deployment is recommended: when this repo updates later, one click on Sync fork in GitHub makes Cloudflare redeploy automatically — no manual code copying.
 
 1. Fork this repository to your own GitHub account.
-2. Create a KV namespace in the Cloudflare dashboard (**Workers & Pages** → **KV** → **Create a namespace**, any name) and optionally a D1 database (**Workers & Pages** → **D1 SQL Database** → **Create**, e.g. `tgbot-antispam`), and note their IDs.
+2. Create a KV namespace in the Cloudflare dashboard (**Workers & Pages** → **KV** → **Create a namespace**, any name) and a D1 database (recommended) (**Workers & Pages** → **D1 SQL Database** → **Create**, e.g. `tgbot-antispam`), and note their IDs.
 3. In your Fork, edit `wrangler.toml` and replace the three placeholders with your own values: `ADMIN_CHAT_ID` (admin group ID), the KV `id`, and the D1 `database_name` / `database_id` (delete that block if you don't want D1).
 4. Cloudflare dashboard → **Workers & Pages** → **Create** → connect a Git repository (Import a repository), authorize GitHub, pick your Fork, keep the default build settings (deploy command `npx wrangler deploy`), and deploy.
 5. After deploying, add the secrets under Worker → **Settings** → **Variables**: `BOT_TOKEN`, `WEBHOOK_SECRET`, and optionally `CAS_API_KEY` (get it at [combot.org](https://combot.org): log in with Telegram → Settings gear → Developers → copy the API key). Never put secrets in `wrangler.toml`.
@@ -95,7 +95,7 @@ If you'd rather not fork, deploy manually — updates then mean copying `worker.
    - `ADMIN_CHAT_ID` (text): the group ID from step 3, starting with `-100`.
    - `CAS_API_KEY` (secret, optional): your Combot CAS anti-spam key. How to get it: open [combot.org](https://combot.org) and log in with Telegram → gear icon (Settings) at the top right → Developers ("Your Combot API key") → copy the API key. Without it, anti-spam uses only the keyless LOLS + GKY.
    - Click **Deploy** to save.
-6. (Optional but recommended) Bind D1: **Workers & Pages** → **D1 SQL Database** → **Create** a database (any name, e.g. `tgbot-antispam`), then back in your Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**. The variable name must be `BOT_DB`; select the database and click **Deploy**. Skipping this still works (falls back to KV).
+6. (Strongly recommended) Bind D1: **Workers & Pages** → **D1 SQL Database** → **Create** a database (any name, e.g. `tgbot-antispam`), then back in your Worker → **Settings** → **Variables** → **D1 Database Bindings** → **Add binding**. The variable name must be `BOT_DB`; select the database and click **Deploy**. Skipping this still works (falls back to KV), but chatting will consume KV write quota.
 
 ### 4.3 Option three: AI deployment (send the prompt to an AI and let it walk you through)
 
@@ -139,9 +139,9 @@ The menu also re-registers itself automatically the first time the Worker runs a
 
 ## Upgrading an existing deployment
 
-Your data (profiles, topic mappings, ban list, blocked words, verification status) lives in your own KV and survives upgrades. Pick the path matching how you deployed:
+Your data (profiles, topic mappings, ban list, blocked words, verification status) lives in your own KV / D1 and survives upgrades. Pick the path matching how you deployed:
 
-**Manual paste**: copy the new `worker.js` in full, paste it into the Worker's Edit code, and Deploy again. Existing bindings and secrets stay as they are. Two optional additions: add the `CAS_API_KEY` secret under Variables to enable CAS, and create a D1 database bound as `BOT_DB` to move the anti-spam cache to D1 (without it, KV is used with identical behavior).
+**Manual paste**: copy the new `worker.js` in full, paste it into the Worker's Edit code, and Deploy again. Existing bindings and secrets stay as they are. Two optional additions: add the `CAS_API_KEY` secret under Variables to enable CAS, and create a D1 database bound as `BOT_DB` to move high-frequency chat data to D1 (if D1 is already bound, nothing to change — tables are auto-created and existing data is backfilled on each user's first message; without it, KV is used with identical behavior).
 
 **Fork deployment**: open your Fork on GitHub and click **Sync fork**; Cloudflare redeploys automatically. If syncing reports a `wrangler.toml` conflict, keep the version with your own values.
 
@@ -193,9 +193,9 @@ Sending a nonexistent command in the admin group only gets the reply "没这个�
 | `BOT_TOKEN` | secret · string | The Telegram bot token (from @BotFather after creating the bot) | Yes |
 | `WEBHOOK_SECRET` | secret · string | Webhook secret; any random string you choose; the `secret_token` used when setting the webhook must be the same one | Yes |
 | `ADMIN_CHAT_ID` | text · integer | The admin group's chat_id (starts with `-100`); the bot only handles admin commands and topic replies in this group | Yes |
-| `BOT_DATA` | KV namespace binding | A Cloudflare KV namespace for user profiles, topic mappings, ban lists, blocked words, message-edit mappings and verification status; the binding variable name must be `BOT_DATA` | Yes |
+| `BOT_DATA` | KV namespace binding | A Cloudflare KV namespace for low-frequency data such as settings, blocked words and the ban list (everything, when D1 is not bound); the binding variable name must be `BOT_DATA` | Yes |
 | `CAS_API_KEY` | secret · string | Combot CAS anti-spam key; get it at [combot.org](https://combot.org) (log in with Telegram → Settings gear → Developers → copy the API key); use your own. Without it, anti-spam uses only LOLS + GKY | No |
-| `BOT_DB` | D1 database binding | A Cloudflare D1 database for the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`. Without it, KV is used instead | No (recommended) |
+| `BOT_DB` | D1 database binding | A Cloudflare D1 database for high-frequency chat data (dedup records, message mappings, user profiles and state, spam and verification temp state), the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`. Without it, KV is used instead | No (strongly recommended) |
 
 There is no server — just this set of variables.
 
@@ -206,7 +206,7 @@ This repo is the open-source version and contains no real secrets or personal in
 | Item | What the open-source version looks like | What you need to do |
 | --- | --- | --- |
 | All secrets and group IDs (`BOT_TOKEN`, `WEBHOOK_SECRET`, `ADMIN_CHAT_ID`, `CAS_API_KEY`) | Not in the code at all — they come from environment variables | Fill in your own values using the table above; never write them into the code or commit them to Git |
-| User data (profiles, topic mappings, ban lists, blocked words, edit mappings) | Not in the repo — at runtime it all lives in your own Cloudflare KV | Nothing |
+| User data (profiles, topic mappings, ban lists, blocked words, edit mappings) | Not in the repo — at runtime it all lives in your own Cloudflare KV / D1 | Nothing |
 
 Beyond that, the code is complete: no features removed, no backdoors, open to review.
 
@@ -214,7 +214,7 @@ Beyond that, the code is complete: no features removed, no backdoors, open to re
 
 - **Messages held before human verification** are kept for at most 5 messages and 24 hours; if verification isn't completed in time, they are discarded. The slider verification page opens inside Telegram (Web App); if a third-party client or some network can't open it, use the in-chat quiz verification instead.
 - **Deleted messages can't be synced**: Telegram doesn't notify bots when a message is deleted, so if the other side deletes a message, your copy stays. This is a Telegram platform limitation; every bot has it.
-- **Edit sync only works for messages forwarded after deployment**, and message mappings are kept in KV for only 3 days; Telegram itself only allows editing messages from about the last 48 hours, which is enough in practice.
+- **Edit sync only works for messages forwarded after deployment**, and message mappings are kept for only 3 days; Telegram itself only allows editing messages from about the last 48 hours, which is enough in practice.
 - **GKY （神膠） has no official API**; the bot parses its public lookup page (gmeow.cc). If they redesign the page or add a captcha, that layer fails open (no false bans) and LOLS/CAS keep working.
 - **Anti-spam appeals use slider verification only** (no quiz fallback). Reaction sync only works for messages with a forwarding mapping (kept 3 days), and reactions appear as the bot's.
 - **The `tg://user?id=` profile button** opens the user's profile in the official Telegram client; whether you can message them directly from there depends on their privacy settings (replying through the bot's topic is unaffected).
@@ -227,7 +227,7 @@ See [CHANGELOG.md](CHANGELOG.md) .
 
 - **BOT_TOKEN is the bot's full authority.** Don't post it anywhere public; if it leaks, send `/revoke` to BotFather to get a new one, then update the Worker's environment variable and the webhook.
 - **Admin commands only work in the admin group, from group admins**: non-admins sending admin commands in the group get nothing; users sending admin commands in private chat are intercepted — never forwarded, never executed. Don't make people you don't trust admins of the admin group.
-- **Bans are permanent** once written to KV; only `/unban` lifts them.
+- **Bans are permanent** once recorded; only `/unban` lifts them.
 - **Blocked-word filtering only applies to messages from users**; admin replies in topics are unaffected.
 
 ## License
