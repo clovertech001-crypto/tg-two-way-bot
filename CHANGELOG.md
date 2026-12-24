@@ -2,6 +2,12 @@
 
 作者： [TG @ziixiix](https://t.me/ziixiix)
 
+## v1.3.0
+
+- 聊天热数据迁 D1：去重改 D1 原子写入，消息对应关系、用户资料与状态、刷屏计数、验证临时状态入 D1，用户状态一次查询、配置内存缓存。绑 D1 后正常聊天几乎零 KV 读写，免费版 KV 写额度不再被聊天吃掉。
+- 旧数据在用户首次发消息时自动从 KV 回填 D1，消息对应关系双读过渡（部署前 3 天内的消息编辑同步不断）；没绑 D1 或设置 `STATE_BACKEND=kv` 时自动退回 KV，功能不变。
+- `/stats` 注册用户数改为 D1 + KV 合并计数（按 ID 去重），迁移期间数字不缩水。
+
 ## v1.2.0
 
 - 接入三个反广告平台（LOLS、神膠 GKY、Combot CAS 可选密钥），`/antispam` 面板切换四档拦截强度；被标记静默封禁并给一次滑动验证申诉机会，管理群按钮审核，通过加白名单。查询缓存与申诉记录存 D1（`BOT_DB`，可选绑定，不绑退回 KV），额度优化：只查新用户、结果长缓存、表情回应跳过去重写入。
@@ -27,6 +33,12 @@
 ---
 
 # English
+
+## v1.3.0
+
+- High-frequency chat data moves to D1: atomic dedup writes, message mappings, user profiles and state, spam counters and verification temp state in D1, user state fetched in one query, config cached in memory. With D1 bound, normal chatting uses almost zero KV reads/writes, so the free-plan KV write quota is no longer consumed by chatting.
+- Existing data is backfilled from KV to D1 on each user's first message, and message mappings are dual-read during the transition (edit sync keeps working for messages from the 3 days before upgrading); without a D1 binding, or with `STATE_BACKEND=kv`, everything falls back to KV with identical behavior.
+- `/stats` registered-user count now merges D1 + KV (deduplicated by ID) so the number doesn't shrink during migration.
 
 ## v1.2.0
 
