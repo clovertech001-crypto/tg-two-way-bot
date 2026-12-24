@@ -16,13 +16,13 @@ workers_dev = true
 
 [vars]
 # 管理群 chat_id（-100 开头），改成你自己的
-ADMIN_CHAT_ID = "-1005962774410"
+ADMIN_CHAT_ID = "-1005922504602"
 
 # KV 命名空间：先在 Cloudflare 后台 Workers & Pages → KV 创建，
 # 把命名空间 ID 填到 id 里（绑定名必须是 BOT_DATA）
 [[kv_namespaces]]
 binding = "BOT_DATA"
-id = "8dc761084c174ef69bdf9eaf27611c20"
+id = "458aadb3336044569a166bf7983a9c49"
 
 # D1 数据库（可选但推荐）：在后台 Workers & Pages → D1 创建后，
 # 把 database_name 和 database_id 改成你的（绑定名必须是 BOT_DB）。
@@ -30,4 +30,4 @@ id = "8dc761084c174ef69bdf9eaf27611c20"
 [[d1_databases]]
 binding = "BOT_DB"
 database_name = "tgbot-antispam"
-database_id = "9166aa42-5524-497c-b5ac-744c82f6e9c9"
+database_id = "195c91dd-3582-456b-b548-833f9a3a5224"
