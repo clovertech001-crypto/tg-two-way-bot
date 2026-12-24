@@ -8,8 +8,16 @@
 # 密钥不要写进这个文件：BOT_TOKEN、WEBHOOK_SECRET、
 # CAS_API_KEY（可选）在 Cloudflare 后台 Worker 的
 # Settings → Variables 里以 Secret 形式添加，同步部署不会覆盖它们。
+#
+# 多机器人：一个仓库一个 main 分支，靠 [env.xxx] 区分。
+# 第一个机器人用最上面的默认配置，部署命令：npx wrangler deploy
+# 第二个机器人用 [env.bot2]，部署命令：npx wrangler deploy --env bot2
+# 以后加第三个就照抄一段 [env.bot3]，换成它自己的
+# Worker 名、管理群 ID、KV ID、D1 ID，部署命令改成 --env bot3。
+# 每个机器人必须有自己独立的 KV、D1、管理群和 token，
+# 绑定名都叫 BOT_DATA / BOT_DB 没关系，ID 不同就不会串数据。
 
-name = "tgbot"
+name = "tg-two-way-bot"
 main = "worker.js"
 compatibility_date = "2026-11-16"
 workers_dev = true
@@ -31,3 +39,22 @@ id = "8dc761084c174ef69bdf9eaf27611c20"
 binding = "BOT_DB"
 database_name = "tgbot-antispam"
 database_id = "9166aa42-5524-497c-b5ac-744c82f6e9c9"
+
+# ===== 第二个机器人（YouYou）=====
+[env.bot2]
+name = "tg-two-way-bot-2"
+main = "worker.js"
+compatibility_date = "2026-11-16"
+workers_dev = true
+
+[env.bot2.vars]
+ADMIN_CHAT_ID = "-1005922504602"
+
+[[env.bot2.kv_namespaces]]
+binding = "BOT_DATA"
+id = "458aadb3336044569a166bf7983a9c49"
+
+[[env.bot2.d1_databases]]
+binding = "BOT_DB"
+database_name = "tgbot-antispam"
+database_id = "195c91dd-3582-456b-b548-833f9a3a5224"
