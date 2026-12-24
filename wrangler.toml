@@ -58,3 +58,5 @@ id = "458aadb3336044569a166bf7983a9c49"
 binding = "BOT_DB"
 database_name = "tgbot-antispam"
 database_id = "195c91dd-3582-456b-b548-833f9a3a5224"
+
+# env 迁移验证 2026-12-24
