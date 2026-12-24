@@ -80,6 +80,8 @@
 
 以后本仓库更新时，在 GitHub 打开你 Fork 的仓库点 **Sync fork**，Cloudflare 会自动拉取新代码重新部署，密钥和绑定都不受影响。如果同步时提示 `wrangler.toml` 冲突，保留你自己填的那份值即可。
 
+Fork 部署卡住了？先看 [Fork 部署常见卡点](fork-deploy-faq.md)：授权后回主页、wrangler.toml 具体改哪几行、老用户升级、多机器人共用一个仓库，都写在里面。
+
 ### 4.2 方式二：手动粘贴部署
 
 不想 Fork 的话也可以手动部署，更新时需要重新复制一遍 `worker.js` 粘贴部署：
