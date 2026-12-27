@@ -452,7 +452,7 @@ async function maybeCleanupHotKv(env) {
 // 避免旧值在删除后被兜底读复活。
 const HOT_KV_FALLBACK_PREFIXES = [
   "emap:", "vhold:", "vprompt", "vquiz", "vchal", "vfail:",
-  "vcool:", "spam:", "aswarn:", "asnotice:", "topic_rebuilt_at:"
+  "vcool:", "spam:", "aswarn:", "asnotice:", "startnotice:", "topic_rebuilt_at:"
 ];
 
 async function hotGet(env, key) {
@@ -955,12 +955,18 @@ async function sendTopicInfoCard(userId, info, env, threadId) {
   let lastError = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      await tg("sendMessage", {
+      const cardMsg = await tg("sendMessage", {
         chat_id: adminChatId(env),
         message_thread_id: threadId,
         text: info,
         reply_markup: profileButton(userId)
       }, env);
+      // 存资料卡消息 ID：转发前编辑它的按钮探活话题还在不在，
+      // 话题被删时资料卡一并消失，编辑会报消息不存在。
+      try {
+        await env.BOT_DATA.put(`topic_card:${threadId}`,
+          String(cardMsg.message_id));
+      } catch {}
       return { ok: true };
     } catch (e) {
       lastError = e;
@@ -1015,13 +1021,20 @@ async function recreateTopicForUser(userId, user, env, oldThreadId, state = null
     if (!current) {
       current = (await loadUserState(env, userId))?.topicThreadId || null;
     }
-    if (current) {
+    // 只有当前话题不是刚失效的那个才复用（并发消息已重建好）；
+    // 当前话题就是失效的旧话题时不能复用，否则重试还往死话题
+    // 转发、消息直接丢（2026-12-27 实测：重建后 60 秒内再删
+    // 话题，用户消息无反应）。
+    if (current && Number(current) !== Number(oldThreadId)) {
       console.warn(`[topic] rebuild throttled for user ${userId}, reusing ${current}`);
       return Number(current);
     }
   }
   await hotPut(env, `topic_rebuilt_at:${userId}`, String(Date.now()), 3600);
-  if (oldThreadId) await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
+  if (oldThreadId) {
+    await env.BOT_DATA.delete(`topic_user:${oldThreadId}`);
+    await env.BOT_DATA.delete(`topic_card:${oldThreadId}`);
+  }
   await env.BOT_DATA.delete(`user_topic:${userId}`);
   await updateUserState(env, userId, { topicThreadId: null }, state);
   const newThreadId = await getTopicForUser(userId, user, env, state);
@@ -1144,6 +1157,10 @@ async function banUser(userId, info, env, state = null) {
 }
 
 async function unbanUser(userId, env, state = null) {
+  // 解封即清节流记录：之后再被封，封禁回复立刻发，不被上次
+  // 封禁的 10 分钟节流吞掉；/start 欢迎语同理。
+  await hotDelete(env, `asnotice:${userId}`);
+  await hotDelete(env, `startnotice:${userId}`);
   await env.BOT_DATA.delete(`ban:${userId}`);
   await env.BOT_DATA.delete(`ban_info:${userId}`);
   await env.BOT_DATA.delete(`topic_closed:${userId}`);
@@ -3173,7 +3190,29 @@ async function processUserMessage(message, env, opts = {}) {
   }
 
   // 真正转发用户消息；话题被删时自动重建后再转一次。
-  const forward = await withTopicRetry(userId, message.from, env, threadId, tid => {
+  const forward = await withTopicRetry(userId, message.from, env, threadId, async tid => {
+    // 探活：删话题不通知机器人，传播延迟期内 copyMessage 会静默
+    // 落 General。先把资料卡按钮原样编辑一遍：成功或「未修改」
+    // 说明话题活着；报消息不存在说明话题已删，抛错触发重建。
+    // 界面无痕，不闪不多消息。老话题没存锚点则跳过（可能漏一条）。
+    const cardId = await env.BOT_DATA.get(`topic_card:${tid}`);
+    if (cardId) {
+      try {
+        await tg("editMessageReplyMarkup", {
+          chat_id: adminId, message_id: Number(cardId),
+          reply_markup: profileButton(userId)
+        }, env);
+      } catch (e) {
+        const m = String(e && e.message || "").toLowerCase();
+        if (/not modified/.test(m)) {
+          // 按钮未变 = 资料卡还在，话题活着。
+        } else if (/message.*not found|message_id_invalid|message to edit not found/.test(m)) {
+          throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+        } else {
+          console.warn("[topic] card probe failed, forwarding anyway", e && e.message);
+        }
+      }
+    }
     const body = {
       chat_id: adminId,
       from_chat_id: message.chat.id,
@@ -3272,10 +3311,15 @@ async function handleMessage(message, env, ctx) {
         await sendVerifyPrompt(message, env, true);
         return;
       }
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
+      // /start 欢迎语 10 分钟内只回一次，避免连发刷屏对刷。
+      const lastStart = Number((await hotGet(env, `startnotice:${userId}`)) || 0);
+      if (Date.now() - lastStart >= 10 * 60 * 1000) {
+        await hotPut(env, `startnotice:${userId}`, String(Date.now()), 3600);
+        await tg("sendMessage", {
+          chat_id: message.chat.id,
+          text: USER_HELP_TEXT
+        }, env);
+      }
       return;
     }
     // /help 已去掉：用户发来就静默丢弃，不回复也不转发给管理员。
@@ -3284,10 +3328,14 @@ async function handleMessage(message, env, ctx) {
     }
     // 管理命令不向普通用户开放：不执行、不转发到管理群话题，只回用户说明。
     if (ADMIN_COMMAND_NAMES.has(privateCommand)) {
-      await tg("sendMessage", {
-        chat_id: message.chat.id,
-        text: USER_HELP_TEXT
-      }, env);
+      const lastStart = Number((await hotGet(env, `startnotice:${userId}`)) || 0);
+      if (Date.now() - lastStart >= 10 * 60 * 1000) {
+        await hotPut(env, `startnotice:${userId}`, String(Date.now()), 3600);
+        await tg("sendMessage", {
+          chat_id: message.chat.id,
+          text: USER_HELP_TEXT
+        }, env);
+      }
       return;
     }
   }
@@ -3299,10 +3347,14 @@ async function handleMessage(message, env, ctx) {
   // 话题已关闭（= 封禁）：只回一句提醒，不转发、不重建。
   // 放在封禁判断前面，关话题的用户收到的是会话已关闭的提醒。
   if (await isTopicClosed(userId, env, state)) {
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "该会话已被管理员关闭，你目前无法发送消息。"
-    }, env);
+    const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
+    if (Date.now() - last >= 10 * 60 * 1000) {
+      await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: "该会话已被管理员关闭，你目前无法发送消息。"
+      }, env);
+    }
     return;
   }
 
@@ -3358,10 +3410,15 @@ async function handleMessage(message, env, ctx) {
       }
       return;
     }
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "你目前无法向此机器人发送消息。"
-    }, env);
+    // 普通封禁回复同样 10 分钟节流，与反广告封禁一致。
+    const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
+    if (Date.now() - last >= 10 * 60 * 1000) {
+      await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: "你目前无法向此机器人发送消息。"
+      }, env);
+    }
     return;
   }
 
@@ -3454,6 +3511,8 @@ async function handleTopicCloseEvent(message, env) {
     // 自动封禁/手动封禁的记录不因重开话题被清掉。
     const info = await getBanInfo(userId, env);
     if (info?.source === "topic_close") {
+      await hotDelete(env, `asnotice:${userId}`);
+      await hotDelete(env, `startnotice:${userId}`);
       await env.BOT_DATA.delete(`ban:${userId}`);
       await env.BOT_DATA.delete(`ban_info:${userId}`);
       await updateUserState(env, userId, { banned: false });
