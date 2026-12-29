@@ -1012,24 +1012,56 @@ async function getTopicForUser(userId, user, env, state = null) {
 // 或刚建好不可写），建话题方据此判断要不要当场重建话题。
 async function sendTopicInfoCard(userId, info, env, threadId) {
   let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // 完整资料卡重试 3 次（间隔递增），还不行发极简卡兜底：
+  // 缺卡的话题没有探活锚点，删话题后消息会漏进 General。
+  const attempts = [
+    { text: info, reply_markup: profileButton(userId) },
+    { text: info, reply_markup: profileButton(userId) },
+    { text: info, reply_markup: profileButton(userId) },
+    { text: `📩 新用户会话\n用户 ID：${userId}`, reply_markup: profileButton(userId) },
+    // 最后兜底：不带按钮。个别用户（无用户名等）主页按钮链接可能
+    // 被 Telegram 拒绝，带按钮的卡怎么发都失败，无按钮至少有卡有锚点。
+    { text: info }
+  ];
+  for (let attempt = 0; attempt < attempts.length; attempt++) {
     try {
       const cardMsg = await tg("sendMessage", {
         chat_id: adminChatId(env),
         message_thread_id: threadId,
-        text: info,
-        reply_markup: profileButton(userId)
+        ...attempts[attempt]
       }, env);
+      // 话题已删的传播延迟期内，往旧话题发消息可能不报错而静默
+      // 落 General：回读落点话题对不上就删掉这张卡并判定话题已删。
+      if (cardMsg && cardMsg.message_thread_id
+          && Number(cardMsg.message_thread_id) !== Number(threadId)) {
+        try {
+          await tg("deleteMessage", {
+            chat_id: adminChatId(env), message_id: cardMsg.message_id
+          }, env);
+        } catch {}
+        return { ok: false, missing: true };
+      }
       // 存资料卡消息 ID：转发前编辑它的按钮探活话题还在不在，
       // 话题被删时资料卡一并消失，编辑会报消息不存在。
       try {
         await env.BOT_DATA.put(`topic_card:${threadId}`,
-          String(cardMsg.message_id));
+          attempts[attempt].reply_markup
+            ? String(cardMsg.message_id)
+            : `${cardMsg.message_id}:nobutton`);
       } catch {}
       return { ok: true };
     } catch (e) {
       lastError = e;
       console.error("topic info card failed", userId, e && e.message);
+      // 用户隐私设置禁止主页链接按钮（BUTTON_USER_PRIVACY_RESTRICTED）：
+      // 带按钮的卡永远发不出去，直接跳到无按钮兜底。
+      if (/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) {
+        attempt = attempts.length - 2;
+        continue;
+      }
+      if (attempt < attempts.length - 1) {
+        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+      }
     }
   }
   return { ok: false, missing: isMissingTopicError(lastError) };
@@ -1043,12 +1075,21 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     `用户 ID：${userId}`
   ].join("\n");
 
-  await tg("sendMessage", {
-    chat_id: adminChatId(env),
-    message_thread_id: threadId,
-    text,
-    reply_markup: profileButton(userId)
-  }, env);
+  try {
+    await tg("sendMessage", {
+      chat_id: adminChatId(env),
+      message_thread_id: threadId,
+      text,
+      reply_markup: profileButton(userId)
+    }, env);
+  } catch (e) {
+    if (!/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) throw e;
+    await tg("sendMessage", {
+      chat_id: adminChatId(env),
+      message_thread_id: threadId,
+      text
+    }, env);
+  }
 }
 
 // ---------- 话题失效自愈 ----------
@@ -3267,11 +3308,30 @@ async function processUserMessage(message, env, opts = {}) {
     // 说明话题活着；报消息不存在说明话题已删，抛错触发重建。
     // 界面无痕，不闪不多消息。老话题没存锚点则跳过（可能漏一条）。
     const cardId = await env.BOT_DATA.get(`topic_card:${tid}`);
+    if (!cardId) {
+      // 缺卡话题（建话题时资料卡发送失败/老话题）没有探活锚点，
+      // 删话题后消息会漏进 General。转发前先补发一张资料卡建立
+      // 锚点；补卡判定话题已删则抛错触发重建。
+      const info = [
+        "📩 新用户会话",
+        `昵称：${displayName(message.from)}`,
+        `用户名：${usernameText(message.from)}`,
+        `用户 ID：${userId}`,
+        "",
+        "直接在本话题内回复，即可发送给用户。",
+        "管理命令也可在本话题或 General 中使用。"
+      ].join("\n");
+      const card = await sendTopicInfoCard(userId, info, env, tid);
+      if (!card.ok && card.missing) {
+        throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+      }
+    }
     if (cardId) {
+      const noButton = String(cardId).endsWith(":nobutton");
       try {
         await tg("editMessageReplyMarkup", {
-          chat_id: adminId, message_id: Number(cardId),
-          reply_markup: profileButton(userId)
+          chat_id: adminId, message_id: Number(String(cardId).split(":")[0]),
+          reply_markup: noButton ? { inline_keyboard: [] } : profileButton(userId)
         }, env);
       } catch (e) {
         const m = String(e && e.message || "").toLowerCase();
