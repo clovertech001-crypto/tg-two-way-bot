@@ -3355,10 +3355,15 @@ async function processUserMessage(message, env, opts = {}) {
   }, state);
   if (forward.closed) {
     // 话题已被管理员关闭：不重建、不转发，告诉用户会话已关闭。
-    await tg("sendMessage", {
-      chat_id: message.chat.id,
-      text: "该会话已被管理员关闭，你目前无法发送消息。"
-    }, env);
+    // 与关话题标记路径共用 asnotice 节流，10 分钟内只回一次。
+    const last = Number((await hotGet(env, `asnotice:${userId}`)) || 0);
+    if (Date.now() - last >= 10 * 60 * 1000) {
+      await hotPut(env, `asnotice:${userId}`, String(Date.now()), 3600);
+      await tg("sendMessage", {
+        chat_id: message.chat.id,
+        text: "该会话已被管理员关闭，你目前无法发送消息。"
+      }, env);
+    }
     return;
   }
   threadId = forward.threadId;
