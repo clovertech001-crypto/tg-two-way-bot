@@ -4,6 +4,8 @@
 
 Author: TG [@ziixiix](https://t.me/ziixiix)
 
+Skip the intro: [ Deployment guide (Fork / Manual / AI deploy)](#quick-start)
+
 A two-way contact bot running on Cloudflare Workers. Users message the bot in private chat, and their messages are automatically forwarded to your admin group, separated into one forum topic per user. When you reply inside a topic, the user receives the bot's reply, just like chatting with a real support agent. Great for customer support, submissions, or contacting a site owner — letting people reach you without exposing your personal account.
 
 No server needed; the Cloudflare free plan is enough.
@@ -18,9 +20,10 @@ No server needed; the Cloudflare free plan is enough.
 - **User profile button**: the first info card in each topic has a "👤 View user profile" button that opens the user's profile by ID — it works even if they haven't set a @username.
 - **Profile update alerts**: when a user changes their display name or username, the topic gets an update card and the topic name is updated to match.
 - **Topic self-healing**: if an admin deletes a user's topic, the bot automatically recreates it when that user messages again and keeps forwarding — no messages are lost and none leak into General (before forwarding, the bot invisibly probes the topic via its info-card button and recreates it immediately if gone).
-- **Info card fault tolerance**: if sending the info card fails when a topic is created, it retries once and never blocks message forwarding; held messages replayed after verification are processed one by one, so one failure doesn't affect the rest.
+- **Info card fault tolerance**: if sending the info card fails when a topic is created, it retries (up to 3 times, then a minimal card) and never blocks message forwarding; if the user set the "forwarded messages" privacy to nobody, Telegram rejects the profile button (`BUTTON_USER_PRIVACY_RESTRICTED`) and the card is sent without the button instead. A topic missing its card gets one re-sent before forwarding to restore the liveness probe, so deleting a topic never leaks messages into General. Held messages replayed after verification are processed one by one, so one failure doesn't affect the rest.
 - **Human verification (slider or quiz)**:unverified users (including users from before this feature launched) have their first private message held, and the bot sends a verification prompt with two side-by-side buttons. "🧩 滑动验证" (slider verification) opens the verification page with a slider puzzle (puzzle images are generated locally by the Worker from a random seed; the gap position exists only on the server and the page never sees the answer, and the result is sent back with a Telegram signature check, so scripts can't forge it); below the slider there is a "遇到问题？改用答题验证" (having trouble? switch to quiz) link that sends the quiz into the chat instead. "🧮 答题验证" (quiz verification) asks a three-number arithmetic question right in the chat (a ± b ± c = ?, answer within 0–20, four options to tap, the correct answer kept server-side only), entirely inside Telegram with no external network needed — the route to use when the verification page won't load on some networks. Questions expire after 5 minutes, a wrong answer brings a new question, and 3 wrong answers trigger a 1-minute cooldown shared with the slider. After passing, the verification messages (prompt and quiz) are deleted automatically and held messages are forwarded — nothing is lost. Verification is done once and never asked again.
 - **New-user ack**: the first time a user sends a message, the bot replies "Message received, please wait, the admin will reply soon." It disappears automatically after 5 seconds.
+- **Custom welcome message**: send `/welcome` in the admin group, then send the new welcome content (text, photo, video, animation or sticker, with optional caption; you can send several messages in a row, up to 5, e.g. a photo first and text second as two separate messages), then send `/welcome 确认` to apply; `/welcome 取消` cancels and `/welcome 默认` restores the default. New users who send `/start` receive the welcome message first, then the human-verification prompt; the welcome message is sent at most once per 10 minutes. Custom (animated) emoji in the text are preserved and render normally when the bot owner has Premium. The bot profile description at the top is separate from the welcome message — edit it via BotFather `/setdescription`; the code never overwrites it.
 - **Ban**: send `/ban` in a topic to ban that user, or ban by ID or @username; closing a topic equals `/ban` and reopening it equals `/unban`. Banned users' messages are never forwarded again, and the ban reply is throttled to once per 10 minutes (same for the `/start` greeting and topic-closed notice; unbanning clears the throttle). Every ban records the time, reason and original message; `/banned` pages through the list (20 per page) and `/banned <ID or @username>` shows the details.
 - **Blocked-word filter**: on by default. With filtering on, a message containing a blocked word permanently bans that user (an admin lifts it manually with `/unban`); with filtering off, nothing is checked. There is no separate auto-ban switch or window/count configuration.
 - **Silent ban**: with `/silent_ban_on`, a blocked-word ban sends no alerts at all (neither to the admin group nor to the banned user, and no topic is created for a new user); check ban records with `/banned`. `/silent_ban_off` restores the in-topic alert. Off by default.
@@ -105,7 +108,7 @@ If you'd rather not follow the tutorial yourself, copy the whole prompt below an
 Please help me deploy this Telegram two-way support bot: https://github.com/ziixiix/tg-two-way-bot
 Read the repo's README_EN.md first, then start. Requirements:
 1. Prefer the Fork deployment with one-click sync updates (Option one): fork the repo, replace the placeholders in wrangler.toml, and connect the repo in Cloudflare for automatic builds, so I can update later with Sync fork.
-2. Go step by step; at each step tell me what you're doing and what you need from me. List upfront what I need to prepare: a Telegram bot token (from @BotFather), an admin group with Topics enabled and its ID, and a Cloudflare account.
+2. Go step by step; at each step tell me what you're doing and what you need from me. List upfront what I need to prepare: a Telegram bot token (from BotFather), an admin group with Topics enabled and its ID, and a Cloudflare account.
 3. Secrets (BOT_TOKEN, WEBHOOK_SECRET, CAS_API_KEY) go only into Cloudflare dashboard Secrets — never into any file or Git commit. Where I can paste them into the dashboard myself, let me do it and just tell me where.
 4. After deploying, set the webhook and register the command menu for me, then verify the Worker URL shows "Telegram two-way bot is running" and have me test topic forwarding by messaging the bot from another account.
 5. If something errors midway, troubleshoot it yourself first; only if you can't fix it, show me the exact error and your assessment.
@@ -171,6 +174,7 @@ Three things to know after upgrading:
 | `/ban` | Ban a user: send it in a topic to ban that topic's user; in the main group, include an ID or @username, e.g. `/ban 123456789` |
 | `/unban` | Unban a user (same usage as `/ban`) |
 | `/banned` | Ban list (20 per page, with paging buttons); `/banned <ID or @username>` shows ban time, reason and original message |
+| `/welcome` | Custom welcome message: send the command, then the new welcome content (text/photo/video/animation/sticker, multiple messages allowed), then `/welcome 确认` to apply; `/welcome 取消` cancels, `/welcome 默认` restores the default |
 | `/addword <word>` | Add a blocked word |
 | `/delword <word>` | Remove a blocked word |
 | `/words` | View blocked words |
@@ -190,12 +194,12 @@ Sending a nonexistent command in the admin group only gets the reply "没这个�
 
 | Name | Type | Description | Required |
 | --- | --- | --- | --- |
-| `BOT_TOKEN` | secret · string | The Telegram bot token (from @BotFather after creating the bot) | Yes |
-| `WEBHOOK_SECRET` | secret · string | Webhook secret; any random string you choose; the `secret_token` used when setting the webhook must be the same one | Yes |
-| `ADMIN_CHAT_ID` | text · integer | The admin group's chat_id (starts with `-100`); the bot only handles admin commands and topic replies in this group | Yes |
-| `BOT_DATA` | KV namespace binding | A Cloudflare KV namespace for low-frequency data such as settings, blocked words and the ban list; the binding variable name must be `BOT_DATA` | Yes |
-| `CAS_API_KEY` | secret · string | Combot CAS anti-spam key; get it at [combot.org](https://combot.org) (log in with Telegram → Settings gear → Developers → copy the API key); use your own. Without it, anti-spam uses only LOLS + GKY | No |
-| `BOT_DB` | D1 database binding | A Cloudflare D1 database for high-frequency chat data (dedup records, message mappings, user profiles and state, spam and verification temp state), the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`; without it the bot refuses to process updates (KV's free write quota is too small, so there is no KV fallback) | Yes |
+| `BOT_TOKEN` | secret | The Telegram bot token (from BotFather after creating the bot) | Yes |
+| `WEBHOOK_SECRET` | secret | Webhook secret; any random string you choose; the `secret_token` used when setting the webhook must be the same one | Yes |
+| `ADMIN_CHAT_ID` | text | The admin group's chat_id (starts with `-100`); the bot only handles admin commands and topic replies in this group | Yes |
+| `BOT_DATA` | text | A Cloudflare KV namespace for low-frequency data such as settings, blocked words and the ban list; the binding variable name must be `BOT_DATA` | Yes |
+| `CAS_API_KEY` | secret | Combot CAS anti-spam key; get it at [combot.org](https://combot.org) (log in with Telegram → Settings gear → Developers → copy the API key); use your own. Without it, anti-spam uses only LOLS + GKY | No |
+| `BOT_DB` | text | A Cloudflare D1 database for high-frequency chat data (dedup records, message mappings, user profiles and state, spam and verification temp state), the anti-spam query cache and unban appeals (tables auto-created); the binding variable name must be `BOT_DB`; without it the bot refuses to process updates (KV's free write quota is too small, so there is no KV fallback) | Yes |
 
 There is no server — just this set of variables.
 

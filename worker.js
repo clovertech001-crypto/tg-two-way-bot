@@ -97,6 +97,64 @@ const USER_HELP_TEXT = [
   "你好！请直接发送文字、图片、视频或文件，管理员收到后会尽快回复。",
 ].join("\n");
 
+// 自定义欢迎语：管理群 /welcome 设置，存 KV welcome_config（JSON）；
+// 支持文字（含动态表情标记）、图片、视频、动图、贴纸（可带说明文字）。
+// 没设置时用上面的默认文案。旧版纯文字 welcome_text 兼容读取。
+async function getWelcomeConfig(env) {
+  try {
+    const raw = await env.BOT_DATA.get("welcome_config");
+    if (raw) {
+      const cfg = JSON.parse(raw);
+      if (cfg && cfg.type) return cfg;
+    }
+    const legacy = await env.BOT_DATA.get("welcome_text");
+    if (legacy && legacy.trim()) return { type: "text", text: legacy };
+  } catch {}
+  return { type: "text", text: USER_HELP_TEXT };
+}
+
+async function getWelcomeText(env) {
+  const cfg = await getWelcomeConfig(env);
+  if (cfg.type === "multi" && Array.isArray(cfg.items)) {
+    return cfg.items.map(item => item.type === "text"
+      ? item.text
+      : ({ photo: "[图片]", video: "[视频]", animation: "[动图]", sticker: "[贴纸]" }[item.type] || "[媒体]")
+        + (item.caption ? "\n" + item.caption : "")).join("\n");
+  }
+  if (cfg.type === "text") return cfg.text;
+  const label = { photo: "[图片]", video: "[视频]", animation: "[动图]", sticker: "[贴纸]" }[cfg.type] || "[媒体]";
+  return cfg.caption ? label + "\n" + cfg.caption : label;
+}
+
+async function sendWelcome(env, chatId) {
+  const cfg = await getWelcomeConfig(env);
+  if (cfg.type === "multi" && Array.isArray(cfg.items)) {
+    for (const item of cfg.items) {
+      await sendWelcomeItem(env, chatId, item);
+    }
+    return;
+  }
+  return sendWelcomeItem(env, chatId, cfg);
+}
+
+async function sendWelcomeItem(env, chatId, cfg) {
+  if (cfg.type === "text") {
+    const body = { chat_id: chatId, text: cfg.text };
+    if (cfg.entities && cfg.entities.length) body.entities = cfg.entities;
+    return tg("sendMessage", body, env);
+  }
+  const method = { photo: "sendPhoto", video: "sendVideo", animation: "sendAnimation", sticker: "sendSticker" }[cfg.type];
+  if (!method || !cfg.file_id) {
+    return tg("sendMessage", { chat_id: chatId, text: USER_HELP_TEXT }, env);
+  }
+  const body = { chat_id: chatId, [cfg.type]: cfg.file_id };
+  if (cfg.caption) {
+    body.caption = cfg.caption;
+    if (cfg.caption_entities && cfg.caption_entities.length) body.caption_entities = cfg.caption_entities;
+  }
+  return tg(method, body, env);
+}
+
 const ADMIN_HELP_TEXT = [
   "机器人管理指令：",
   "",
@@ -111,6 +169,7 @@ const ADMIN_HELP_TEXT = [
   "/silent_ban_off - 关闭静默封禁",
   "/antispam - 反广告拦截强度🛡️",
   "/banned - 封禁名单+ID/用户名查看详情",
+  "/welcome - 自定义欢迎语",
   "",
   "/spam_set 1m 5 10m - 设置刷屏禁言规则",
   "/spam_reset - 清空计数/解除禁言",
@@ -144,6 +203,7 @@ const ADMIN_COMMANDS = [
   { command: "silent_ban_off", description: "关闭静默封禁" },
   { command: "antispam", description: "反广告拦截强度🛡️" },
   { command: "banned", description: "封禁名单+ID/用户名查看详情" },
+  { command: "welcome", description: "自定义欢迎语" },
   { command: "spam_set", description: "设置刷屏禁言规则" },
   { command: "spam_reset", description: "清空计数/解除禁言" },
   { command: "spam_on", description: "开启刷屏禁言" },
@@ -161,7 +221,7 @@ const ADMIN_COMMAND_NAMES = new Set([
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "2026-12-24-antispam2";
+const MENU_VERSION = "2026-12-28-welcome";
 
 async function ensureMenuRegistered(env) {
   try {
@@ -182,9 +242,8 @@ async function registerCommands(env) {
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "all_private_chats" } }, env);
   await tg("setMyCommands", { commands: USER_COMMANDS, scope: { type: "chat", chat_id: adminId } }, env);
   await tg("setMyCommands", { commands: ADMIN_COMMANDS, scope: { type: "chat_administrators", chat_id: adminId } }, env);
-  // 机器人说明一律用简体中文。
-  await tg("setMyShortDescription", { short_description: "直接发消息联系管理员。" }, env);
-  await tg("setMyDescription", { description: USER_HELP_TEXT }, env);
+  // 机器人简介（顶部「它能做什么」）不在代码里设置，去 @BotFather 改，
+  // 刷新菜单不会覆盖。欢迎语是 /start 的回复，用 /welcome 自定义，两者独立。
   return { userCommands: USER_COMMANDS.length, adminCommands: ADMIN_COMMANDS.length };
 }
 
@@ -953,24 +1012,56 @@ async function getTopicForUser(userId, user, env, state = null) {
 // 或刚建好不可写），建话题方据此判断要不要当场重建话题。
 async function sendTopicInfoCard(userId, info, env, threadId) {
   let lastError = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // 完整资料卡重试 3 次（间隔递增），还不行发极简卡兜底：
+  // 缺卡的话题没有探活锚点，删话题后消息会漏进 General。
+  const attempts = [
+    { text: info, reply_markup: profileButton(userId) },
+    { text: info, reply_markup: profileButton(userId) },
+    { text: info, reply_markup: profileButton(userId) },
+    { text: `📩 新用户会话\n用户 ID：${userId}`, reply_markup: profileButton(userId) },
+    // 最后兜底：不带按钮。个别用户（无用户名等）主页按钮链接可能
+    // 被 Telegram 拒绝，带按钮的卡怎么发都失败，无按钮至少有卡有锚点。
+    { text: info }
+  ];
+  for (let attempt = 0; attempt < attempts.length; attempt++) {
     try {
       const cardMsg = await tg("sendMessage", {
         chat_id: adminChatId(env),
         message_thread_id: threadId,
-        text: info,
-        reply_markup: profileButton(userId)
+        ...attempts[attempt]
       }, env);
+      // 话题已删的传播延迟期内，往旧话题发消息可能不报错而静默
+      // 落 General：回读落点话题对不上就删掉这张卡并判定话题已删。
+      if (cardMsg && cardMsg.message_thread_id
+          && Number(cardMsg.message_thread_id) !== Number(threadId)) {
+        try {
+          await tg("deleteMessage", {
+            chat_id: adminChatId(env), message_id: cardMsg.message_id
+          }, env);
+        } catch {}
+        return { ok: false, missing: true };
+      }
       // 存资料卡消息 ID：转发前编辑它的按钮探活话题还在不在，
       // 话题被删时资料卡一并消失，编辑会报消息不存在。
       try {
         await env.BOT_DATA.put(`topic_card:${threadId}`,
-          String(cardMsg.message_id));
+          attempts[attempt].reply_markup
+            ? String(cardMsg.message_id)
+            : `${cardMsg.message_id}:nobutton`);
       } catch {}
       return { ok: true };
     } catch (e) {
       lastError = e;
       console.error("topic info card failed", userId, e && e.message);
+      // 用户隐私设置禁止主页链接按钮（BUTTON_USER_PRIVACY_RESTRICTED）：
+      // 带按钮的卡永远发不出去，直接跳到无按钮兜底。
+      if (/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) {
+        attempt = attempts.length - 2;
+        continue;
+      }
+      if (attempt < attempts.length - 1) {
+        await new Promise(r => setTimeout(r, 800 * (attempt + 1)));
+      }
     }
   }
   return { ok: false, missing: isMissingTopicError(lastError) };
@@ -984,12 +1075,21 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     `用户 ID：${userId}`
   ].join("\n");
 
-  await tg("sendMessage", {
-    chat_id: adminChatId(env),
-    message_thread_id: threadId,
-    text,
-    reply_markup: profileButton(userId)
-  }, env);
+  try {
+    await tg("sendMessage", {
+      chat_id: adminChatId(env),
+      message_thread_id: threadId,
+      text,
+      reply_markup: profileButton(userId)
+    }, env);
+  } catch (e) {
+    if (!/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) throw e;
+    await tg("sendMessage", {
+      chat_id: adminChatId(env),
+      message_thread_id: threadId,
+      text
+    }, env);
+  }
 }
 
 // ---------- 话题失效自愈 ----------
@@ -2665,12 +2765,24 @@ async function completeVerification(userId, env, ctx, extraMsgs = [], state = nu
   if (fresh ? fresh.banned : await isBanned(userId, env)) return;
   const stillHeld = state && state.heldRaw !== undefined
     ? state.heldRaw : await hotGet(env, `vhold:${userId}`);
-  await tg("sendMessage", {
+  const passNotice = await tg("sendMessage", {
     chat_id: Number(userId),
     text: stillHeld
       ? "✅ 验证通过！你的消息已收到，管理员会尽快查看。之后直接发消息即可，不用再验证。"
       : "✅ 验证通过！你的消息已转给管理员，之后直接发消息即可，不用再验证。"
   }, env);
+  // 验证通过通知 10 秒后自动删除，保持聊天干净。
+  if (passNotice && passNotice.message_id && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil((async () => {
+      await new Promise(resolve => setTimeout(resolve, 10000));
+      try {
+        await tg("deleteMessage", {
+          chat_id: Number(userId),
+          message_id: passNotice.message_id
+        }, env);
+      } catch {}
+    })());
+  }
 }
 
 // ---------- 聊天答题验证（验证页打不开时的全网通入口） ----------
@@ -3196,11 +3308,30 @@ async function processUserMessage(message, env, opts = {}) {
     // 说明话题活着；报消息不存在说明话题已删，抛错触发重建。
     // 界面无痕，不闪不多消息。老话题没存锚点则跳过（可能漏一条）。
     const cardId = await env.BOT_DATA.get(`topic_card:${tid}`);
+    if (!cardId) {
+      // 缺卡话题（建话题时资料卡发送失败/老话题）没有探活锚点，
+      // 删话题后消息会漏进 General。转发前先补发一张资料卡建立
+      // 锚点；补卡判定话题已删则抛错触发重建。
+      const info = [
+        "📩 新用户会话",
+        `昵称：${displayName(message.from)}`,
+        `用户名：${usernameText(message.from)}`,
+        `用户 ID：${userId}`,
+        "",
+        "直接在本话题内回复，即可发送给用户。",
+        "管理命令也可在本话题或 General 中使用。"
+      ].join("\n");
+      const card = await sendTopicInfoCard(userId, info, env, tid);
+      if (!card.ok && card.missing) {
+        throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+      }
+    }
     if (cardId) {
+      const noButton = String(cardId).endsWith(":nobutton");
       try {
         await tg("editMessageReplyMarkup", {
-          chat_id: adminId, message_id: Number(cardId),
-          reply_markup: profileButton(userId)
+          chat_id: adminId, message_id: Number(String(cardId).split(":")[0]),
+          reply_markup: noButton ? { inline_keyboard: [] } : profileButton(userId)
         }, env);
       } catch (e) {
         const m = String(e && e.message || "").toLowerCase();
@@ -3305,9 +3436,14 @@ async function handleMessage(message, env, ctx) {
   if (message.text) {
     const privateCommand = message.text.trim().split(/\s+/)[0].split("@")[0].toLowerCase();
     if (privateCommand === "/start") {
-      // 未验证用户发 /start：直接给验证提示（验证一次，之后免验证）。
+      // 未验证用户发 /start：先发欢迎语，再给验证提示（验证一次，之后免验证）。
       const state = await loadUserState(env, userId);
       if (!(await isVerified(userId, env, state))) {
+        const lastStart = Number((await hotGet(env, `startnotice:${userId}`)) || 0);
+        if (Date.now() - lastStart >= 10 * 60 * 1000) {
+          await hotPut(env, `startnotice:${userId}`, String(Date.now()), 3600);
+          await sendWelcome(env, message.chat.id);
+        }
         await sendVerifyPrompt(message, env, true);
         return;
       }
@@ -3315,10 +3451,7 @@ async function handleMessage(message, env, ctx) {
       const lastStart = Number((await hotGet(env, `startnotice:${userId}`)) || 0);
       if (Date.now() - lastStart >= 10 * 60 * 1000) {
         await hotPut(env, `startnotice:${userId}`, String(Date.now()), 3600);
-        await tg("sendMessage", {
-          chat_id: message.chat.id,
-          text: USER_HELP_TEXT
-        }, env);
+        await sendWelcome(env, message.chat.id);
       }
       return;
     }
@@ -3331,10 +3464,7 @@ async function handleMessage(message, env, ctx) {
       const lastStart = Number((await hotGet(env, `startnotice:${userId}`)) || 0);
       if (Date.now() - lastStart >= 10 * 60 * 1000) {
         await hotPut(env, `startnotice:${userId}`, String(Date.now()), 3600);
-        await tg("sendMessage", {
-          chat_id: message.chat.id,
-          text: USER_HELP_TEXT
-        }, env);
+        await sendWelcome(env, message.chat.id);
       }
       return;
     }
@@ -3527,6 +3657,70 @@ async function handleAdminMessage(message, env) {
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
 
+  // 自定义欢迎语设置流程：管理员发 /welcome 后，下一条非指令消息
+  // 就是新欢迎语草稿（文字/图片/视频/动图/贴纸，可带说明），
+  // 先存下来等 /welcome 确认，不转发给用户。
+  if ((!text || !text.startsWith("/")) && message.from?.id) {
+    const pendingKey = `welcome_pending:${message.from.id}`;
+    const pending = await env.BOT_DATA.get(pendingKey);
+    if (pending === "waiting" || (pending && pending.startsWith("{"))) {
+      const replyHere = async (value) => tg("sendMessage", {
+        chat_id: adminChatId(env),
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: value
+      }, env);
+      let draft = null;
+      if (text) {
+        if (text.length > 1000) {
+          await replyHere("欢迎语太长了，最多 1000 字，请重新发送。");
+          return;
+        }
+        draft = { type: "text", text };
+        if (message.entities && message.entities.length) draft.entities = message.entities;
+      } else if (message.photo && message.photo.length) {
+        draft = { type: "photo", file_id: message.photo[message.photo.length - 1].file_id };
+      } else if (message.video) {
+        draft = { type: "video", file_id: message.video.file_id };
+      } else if (message.animation) {
+        draft = { type: "animation", file_id: message.animation.file_id };
+      } else if (message.sticker) {
+        draft = { type: "sticker", file_id: message.sticker.file_id };
+      }
+      if (!draft) {
+        await replyHere("只支持文字、图片、视频、动图或贴纸，请重新发送。");
+        return;
+      }
+      if (draft.type !== "text" && draft.type !== "sticker" && message.caption) {
+        if (message.caption.length > 1024) {
+          await replyHere("说明文字太长了，最多 1024 字，请重新发送。");
+          return;
+        }
+        draft.caption = message.caption;
+        if (message.caption_entities && message.caption_entities.length) {
+          draft.caption_entities = message.caption_entities;
+        }
+      }
+      // 可连续发送多条（如先发图片、再发文字），逐条追加为草稿，
+      // /welcome 确认 后按顺序逐条发送给新用户。
+      let items = [];
+      if (pending && pending.startsWith("{")) {
+        try { items = JSON.parse(pending).items || []; } catch {}
+      }
+      if (items.length >= 5) {
+        await replyHere("欢迎语最多 5 条，发送 /welcome 确认 完成设置，发送 /welcome 取消 放弃。");
+        return;
+      }
+      items.push(draft);
+      await env.BOT_DATA.put(pendingKey, JSON.stringify({ items }), { expirationTtl: 600 });
+      await replyHere([
+        `已收到第 ${items.length} 条。`,
+        "可继续发送下一条（最多 5 条），或发送 /welcome 确认 完成设置",
+        "发送 /welcome 取消 放弃。"
+      ].join("\n"));
+      return;
+    }
+  }
+
   // 关键修复：先处理管理命令，不再因 General 没有 topic_user 映射而直接 return。
   if (text.startsWith("/")) {
     const handled = await handleAdminCommand(message, text, env);
@@ -3572,7 +3766,7 @@ async function handleAdminCommand(message, text, env) {
   const knownCommands = new Set([
     "/start", "/help", "/ping", "/stats", "/setmenu",
     "/ban", "/unban", "/banned",
-    "/silent_ban_on", "/silent_ban_off", "/antispam",
+    "/silent_ban_on", "/silent_ban_off", "/antispam", "/welcome",
     "/addword", "/delword", "/words",
     "/filter_on", "/filter_off",
     "/spam_set", "/spam_on",
@@ -3606,6 +3800,50 @@ async function handleAdminCommand(message, text, env) {
 
   if (command === "/start" || command === "/help") {
     await reply(ADMIN_HELP_TEXT);
+    return true;
+  }
+
+  if (command === "/welcome") {
+    const pendingKey = `welcome_pending:${message.from.id}`;
+    if (arg === "确认") {
+      const pending = await env.BOT_DATA.get(pendingKey);
+      let items = null;
+      try { items = JSON.parse(pending || "{}").items || null; } catch {}
+      if (!items || !items.length) {
+        await reply("没有待确认的欢迎语。先发送 /welcome，再发送新的欢迎语。");
+        return true;
+      }
+      const config = items.length === 1 ? items[0] : { type: "multi", items };
+      await env.BOT_DATA.put("welcome_config", JSON.stringify(config));
+      await env.BOT_DATA.delete("welcome_text");
+      await env.BOT_DATA.delete(pendingKey);
+      await reply("✅ 欢迎语已更新，新用户发 /start 就会看到新的。");
+      return true;
+    }
+    if (arg === "取消") {
+      await env.BOT_DATA.delete(pendingKey);
+      await reply("已取消，欢迎语保持不变。");
+      return true;
+    }
+    if (arg === "默认" || arg.toLowerCase() === "reset") {
+      await env.BOT_DATA.delete("welcome_config");
+      await env.BOT_DATA.delete("welcome_text");
+      await env.BOT_DATA.delete(pendingKey);
+      await reply("✅ 欢迎语已恢复默认。");
+      return true;
+    }
+    await env.BOT_DATA.put(pendingKey, "waiting", { expirationTtl: 600 });
+    await reply([
+      "当前欢迎语：",
+      "",
+      await getWelcomeText(env),
+      "",
+      "请直接发送编辑好的新的欢迎语（文字可换行、最多 1000 字；也可发图片、视频、动图或贴纸，可带说明文字；可连续发送多条，最多 5 条）",
+      "",
+      "发送后用 /welcome 确认 完成设置。",
+      "恢复默认：发送 /welcome 默认",
+      "放弃设置：发送 /welcome 取消"
+    ].join("\n"));
     return true;
   }
 
