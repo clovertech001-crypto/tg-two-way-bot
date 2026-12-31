@@ -3417,21 +3417,32 @@ async function processUserMessage(message, env, opts = {}) {
     // 界面无痕，不闪不多消息。老话题没存锚点则跳过（可能漏一条）。
     const cardId = await env.BOT_DATA.get(`topic_card:${tid}`);
     if (!cardId) {
-      // 缺卡话题（建话题时资料卡发送失败/老话题）没有探活锚点，
-      // 删话题后消息会漏进 General。转发前先补发一张资料卡建立
-      // 锚点；补卡判定话题已删则抛错触发重建。
-      const info = [
-        "📩 新用户会话",
-        `昵称：${displayName(message.from)}`,
-        `用户名：${usernameText(message.from)}`,
-        `用户 ID：${userId}`,
-        "",
-        "直接在本话题内回复，即可发送给用户。",
-        "管理命令也可在本话题或 General 中使用。"
-      ].join("\n");
-      const card = await sendTopicInfoCard(userId, info, env, tid);
-      if (!card.ok && card.missing) {
-        throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+      // 缺锚点话题（老话题/建话题时资料卡发送失败）：不补发新用户
+      // 卡，发一个「.」探活——落点话题对不上说明话题已删（消息
+      // 静默落 General），删掉探活点并抛错触发重建；落点对了删掉
+      // 探活点照常转发，转发副本随后存为锚点（见下方）。
+      let probe = null;
+      try {
+        probe = await tg("sendMessage", {
+          chat_id: adminId, message_thread_id: tid, text: "."
+        }, env);
+      } catch (e) {
+        if (isMissingTopicError(e)) {
+          throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+        }
+        console.warn("[topic] dot probe failed, forwarding anyway", e && e.message);
+      }
+      if (probe?.message_id) {
+        const landedWrong = probe.message_thread_id
+          && Number(probe.message_thread_id) !== Number(tid);
+        try {
+          await tg("deleteMessage", {
+            chat_id: adminId, message_id: probe.message_id
+          }, env);
+        } catch {}
+        if (landedWrong) {
+          throw new Error(`topic card gone for thread ${tid} (thread not found)`);
+        }
       }
     }
     if (cardId) {
@@ -3476,6 +3487,16 @@ async function processUserMessage(message, env, opts = {}) {
   }
   threadId = forward.threadId;
   const copied = forward.result;
+
+  // 缺锚点话题探活通过后，拿转发副本当锚点：之后探活编辑它的
+  // 空键盘即可，不再发探活点、也不补新用户卡。
+  try {
+    if (copied?.message_id &&
+        !(await env.BOT_DATA.get(`topic_card:${threadId}`))) {
+      await env.BOT_DATA.put(`topic_card:${threadId}`,
+        `${copied.message_id}:nobutton`);
+    }
+  } catch {}
 
   // 宽松档单平台标记提醒（只提醒不封禁），发一次就清标记。
   // 标记随 loadUserState 一次查回，不再每条消息单独读。
