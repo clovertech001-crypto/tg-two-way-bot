@@ -1084,8 +1084,10 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     `用户 ID：${userId}`
   ].join("\n");
 
+  let cardMsg = null;
+  let noButton = false;
   try {
-    await tg("sendMessage", {
+    cardMsg = await tg("sendMessage", {
       chat_id: adminChatId(env),
       message_thread_id: threadId,
       text,
@@ -1093,12 +1095,22 @@ async function updateTopicProfile(userId, profile, threadId, env) {
     }, env);
   } catch (e) {
     if (!/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) throw e;
-    await tg("sendMessage", {
+    noButton = true;
+    cardMsg = await tg("sendMessage", {
       chat_id: adminChatId(env),
       message_thread_id: threadId,
       text
     }, env);
   }
+  // 话题还没有探活锚点时，这张资料更新卡直接当锚点，免得紧接着
+  // 转发时补卡逻辑再发一张「新用户会话」卡。
+  try {
+    if (cardMsg?.message_id &&
+        !(await env.BOT_DATA.get(`topic_card:${threadId}`))) {
+      await env.BOT_DATA.put(`topic_card:${threadId}`,
+        noButton ? `${cardMsg.message_id}:nobutton` : String(cardMsg.message_id));
+    }
+  } catch {}
 }
 
 // ---------- 话题失效自愈 ----------
