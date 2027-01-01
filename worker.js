@@ -3914,8 +3914,8 @@ async function handleAdminCommand(message, text, env) {
     "/spam_off", "/spam_reset"
   ]);
 
-  const reply = async (value, replyMarkup, parseMode) => {
-    const body = { chat_id: chatId, text: value };
+  const reply = async (value, replyMarkup, parseMode, extra) => {
+    const body = { chat_id: chatId, text: value, ...(extra || {}) };
     if (parseMode) body.parse_mode = parseMode;
     // General 中有些客户端会传入 thread_id；有值就回复到原话题，没有则发到群主聊天区。
     if (threadId) body.message_thread_id = threadId;
@@ -4141,8 +4141,9 @@ async function handleAdminCommand(message, text, env) {
       `用户名：${esc(username)}`,
       `封禁时间：${info ? formatBanTime(info.time) : "无记录（记录功能上线前封禁）"}`,
       `封禁原因：${esc(info?.reason || "无记录（记录功能上线前封禁）")}`,
-      `当时原文：<tg-spoiler>${esc(original)}</tg-spoiler>`
-    ].join("\n"), profileButton(targetId), "HTML");
+      `当时原文：\n<tg-spoiler>${esc(original)}</tg-spoiler>`
+    ].join("\n"), profileButton(targetId), "HTML",
+    { link_preview_options: { is_disabled: true } });
     return true;
   }
 
