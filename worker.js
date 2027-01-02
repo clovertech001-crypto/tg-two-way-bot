@@ -160,6 +160,9 @@ const ADMIN_HELP_TEXT = [
   "",
   "/ban - 封禁该用户",
   "/unban - 解除封禁",
+  "/del - 回复发错的消息删除（两边都删）",
+  "/clear - 清空该用户侧能删的消息",
+  "/ban_clear - 封禁并清空该用户侧消息",
   "/words - 查看使用屏蔽词",
   "/addword 关键词 - 添加屏蔽词",
   "/delword 关键词 - 删除屏蔽词",
@@ -200,6 +203,9 @@ const ADMIN_COMMANDS = [
   { command: "stats", description: "统计与设置" },
   { command: "ban", description: "封禁该用户" },
   { command: "unban", description: "解除封禁" },
+  { command: "del", description: "回复发错的消息删除" },
+  { command: "clear", description: "清空该用户侧消息" },
+  { command: "ban_clear", description: "封禁并清空消息" },
   { command: "words", description: "查看使用屏蔽词" },
   { command: "addword", description: "添加屏蔽词" },
   { command: "delword", description: "删除屏蔽词" },
@@ -230,7 +236,7 @@ const ADMIN_COMMAND_NAMES = new Set([
 
 // 命令菜单版本号：改动 USER_COMMANDS / ADMIN_COMMANDS 后改这个值，
 // Worker 下次冷启动时自动重新注册菜单，不用手动跑 /setmenu。
-const MENU_VERSION = "2027-01-01-help-stats";
+const MENU_VERSION = "2027-01-02-ban-clear";
 
 async function ensureMenuRegistered(env) {
   try {
@@ -439,6 +445,18 @@ async function tg(method, body, env) {
   if (!response.ok || !data.ok) {
     throw new Error(`Telegram ${method} failed: ${data.description || response.status}`);
   }
+  // 记录机器人发给用户的每条消息 ID（umsg:<userId>:<messageId>，3 天过期），
+  // 资料卡「清空用户」时批量删除用户侧能删的消息（48 小时内）。
+  try {
+    const sendMethods = ["sendMessage", "sendPhoto", "sendVideo", "sendAnimation",
+      "sendSticker", "sendDocument", "sendAudio", "sendVoice",
+      "copyMessage", "forwardMessage"];
+    if (sendMethods.includes(method) && Number(body?.chat_id) > 0
+        && data.result?.message_id) {
+      await hotPut(env, `umsg:${body.chat_id}:${data.result.message_id}`,
+        "1", 3 * 24 * 3600);
+    }
+  } catch {}
   return data.result;
 }
 
@@ -951,6 +969,90 @@ function profileButton(userId) {
   };
 }
 
+// 用户资料卡四按钮：加入白名单 / 用户主页 / 拉黑用户 / 清空用户。
+// 主页按钮遇隐私受限用户会被 Telegram 拒绝，整卡走无按钮兜底。
+function userCardButtons(userId) {
+  return {
+    inline_keyboard: [
+      [
+        { text: "加入白名单", callback_data: `card:wl:${userId}` },
+        { text: "用户主页", url: `tg://user?id=${userId}` }
+      ],
+      [
+        { text: "拉黑用户", callback_data: `card:ban:${userId}` },
+        { text: "清空用户", callback_data: `card:clear:${userId}` }
+      ]
+    ]
+  };
+}
+
+// 清空用户：删除用户侧聊天里能删的全部消息（机器人发的 + 用户发的，
+// 48 小时内；更早的 Telegram 不让机器人删）。消息 ID 来自 umsg 记录
+// 与 emap 映射（覆盖记录功能上线前的转发副本）。返回尝试删除条数。
+async function clearUserMessages(userId, env) {
+  const ids = new Set();
+  // 只收 48 小时内的记录：emap/umsg 存 3 天，expires_at 减 1 天
+  // 之后即消息满 48 小时。混入超龄 ID 会让整批 deleteMessages 失败，
+  // 一条都删不掉（2027-01-02 实测）。
+  const cutoff = Date.now() + 24 * 3600 * 1000;
+  try {
+    const rows = await env.BOT_DB.prepare(
+      "SELECT key FROM hot_kv WHERE (key LIKE ? OR key LIKE ?) " +
+      "AND (expires_at IS NULL OR expires_at > ?)"
+    ).bind(`umsg:${userId}:%`, `emap:${userId}:%`, cutoff).all();
+    for (const row of rows.results || []) {
+      const mid = Number(String(row.key).split(":").pop());
+      if (mid) ids.add(mid);
+    }
+    const copies = await env.BOT_DB.prepare(
+      "SELECT value FROM hot_kv WHERE key LIKE ? AND value LIKE ? " +
+      "AND (expires_at IS NULL OR expires_at > ?)"
+    ).bind("emap:%", `%"c":${userId}%`, cutoff).all();
+    for (const row of copies.results || []) {
+      try {
+        const target = JSON.parse(row.value);
+        if (Number(target.c) === Number(userId) && target.m) ids.add(Number(target.m));
+      } catch {}
+    }
+  } catch (e) {
+    console.error("clearUserMessages collect failed:", e?.message || String(e));
+  }
+  // 记录功能上线前的机器人消息（欢迎语等）没有 ID 记录：私聊消息 ID
+  // 连续，在最近记录的 ID 区间内补扫（往前多扫 50 个盖住欢迎语），
+  // 不存在的自动跳过。不能大范围扫：混入超龄消息会让整批失败、
+  // 逐条重试几百次，指令半天没反应（2027-01-02 实测）。
+  if (ids.size) {
+    const maxId = Math.max(...ids);
+    const minId = Math.min(...ids);
+    for (let mid = Math.max(1, minId - 50); mid <= maxId; mid++) ids.add(mid);
+  }
+  const list = [...ids].sort((a, b) => a - b);
+  for (let i = 0; i < list.length; i += 100) {
+    const batch = list.slice(i, i + 100);
+    try {
+      await tg("deleteMessages", {
+        chat_id: Number(userId), message_ids: batch
+      }, env);
+    } catch (e) {
+      // 整批失败（混有超龄/不可删消息）时逐条删，能删多少算多少。
+      console.error("clearUserMessages batch failed, retrying singly:",
+        e?.message || String(e));
+      for (const mid of batch) {
+        try {
+          await tg("deleteMessage", {
+            chat_id: Number(userId), message_id: mid
+          }, env);
+        } catch {}
+      }
+    }
+  }
+  try {
+    await env.BOT_DB.prepare("DELETE FROM hot_kv WHERE key LIKE ?")
+      .bind(`umsg:${userId}:%`).run();
+  } catch {}
+  return list.length;
+}
+
 async function getTopicForUser(userId, user, env, state = null) {
   if (state?.topicThreadId) return Number(state.topicThreadId);
   if (!state) {
@@ -1024,10 +1126,10 @@ async function sendTopicInfoCard(userId, info, env, threadId) {
   // 完整资料卡重试 3 次（间隔递增），还不行发极简卡兜底：
   // 缺卡的话题没有探活锚点，删话题后消息会漏进 General。
   const attempts = [
-    { text: info, reply_markup: profileButton(userId) },
-    { text: info, reply_markup: profileButton(userId) },
-    { text: info, reply_markup: profileButton(userId) },
-    { text: `📩 新用户会话\n用户 ID：${userId}`, reply_markup: profileButton(userId) },
+    { text: info, reply_markup: userCardButtons(userId) },
+    { text: info, reply_markup: userCardButtons(userId) },
+    { text: info, reply_markup: userCardButtons(userId) },
+    { text: `📩 新用户会话\n用户 ID：${userId}`, reply_markup: userCardButtons(userId) },
     // 最后兜底：不带按钮。个别用户（无用户名等）主页按钮链接可能
     // 被 Telegram 拒绝，带按钮的卡怎么发都失败，无按钮至少有卡有锚点。
     { text: info }
@@ -1091,7 +1193,7 @@ async function updateTopicProfile(userId, profile, threadId, env) {
       chat_id: adminChatId(env),
       message_thread_id: threadId,
       text,
-      reply_markup: profileButton(userId)
+      reply_markup: userCardButtons(userId)
     }, env);
   } catch (e) {
     if (!/BUTTON_USER_PRIVACY_RESTRICTED/i.test(String(e && e.message || ""))) throw e;
@@ -2931,6 +3033,78 @@ async function handleCallbackQuery(query, env, ctx) {
       }, env);
     } catch {}
   };
+  if (data.startsWith("card:")) {
+    if (!chat || chat.id !== adminChatId(env) ||
+        !(await isGroupAdmin({ from: query.from }, env))) {
+      await answer("只有管理群管理员可以操作。");
+      return;
+    }
+    const [, action, targetId] = data.split(":");
+    if (!/^\d+$/.test(targetId || "")) { await answer(); return; }
+    if (action === "wl") {
+      if (await isWhitelisted(targetId, env)) {
+        await answer("该用户已在白名单。");
+      } else {
+        await addWhitelist(targetId, env);
+        await answer("已加入白名单，全部豁免。");
+      }
+      return;
+    }
+    if (action === "ban") {
+      if (await isBanned(targetId, env)) {
+        await answer("该用户已被封禁。");
+      } else {
+        await banUser(targetId, {
+          reason: "管理员手动封禁（资料卡）", text: "", source: "manual"
+        }, env);
+        await answer("已拉黑该用户。");
+      }
+      return;
+    }
+    if (action === "clear") {
+      // 清空不可恢复，先把卡片按钮换成确认/取消，防误触。
+      await answer("确认要清空该用户侧能删的全部消息吗？");
+      if (messageId) {
+        try {
+          await tg("editMessageReplyMarkup", {
+            chat_id: chat.id, message_id: messageId,
+            reply_markup: { inline_keyboard: [[
+              { text: "确认清空", callback_data: `card:clearok:${targetId}` },
+              { text: "取消", callback_data: `card:cancel:${targetId}` }
+            ]] }
+          }, env);
+        } catch {}
+      }
+      return;
+    }
+    if (action === "cancel") {
+      await answer("已取消。");
+      if (messageId) {
+        try {
+          await tg("editMessageReplyMarkup", {
+            chat_id: chat.id, message_id: messageId,
+            reply_markup: userCardButtons(targetId)
+          }, env);
+        } catch {}
+      }
+      return;
+    }
+    if (action === "clearok") {
+      const count = await clearUserMessages(targetId, env);
+      await answer(`已清空 ${count} 条（48 小时外的删不了）。`);
+      if (messageId) {
+        try {
+          await tg("editMessageReplyMarkup", {
+            chat_id: chat.id, message_id: messageId,
+            reply_markup: userCardButtons(targetId)
+          }, env);
+        } catch {}
+      }
+      return;
+    }
+    await answer();
+    return;
+  }
   if (data.startsWith("banned:")) {
     if (!chat || chat.id !== adminChatId(env) ||
         !(await isGroupAdmin({ from: query.from }, env))) {
@@ -3450,7 +3624,7 @@ async function processUserMessage(message, env, opts = {}) {
       try {
         await tg("editMessageReplyMarkup", {
           chat_id: adminId, message_id: Number(String(cardId).split(":")[0]),
-          reply_markup: noButton ? { inline_keyboard: [] } : profileButton(userId)
+          reply_markup: noButton ? { inline_keyboard: [] } : userCardButtons(userId)
         }, env);
       } catch (e) {
         const m = String(e && e.message || "").toLowerCase();
@@ -3557,12 +3731,18 @@ async function handleMessage(message, env, ctx) {
 
   // 管理群消息：无论 General 还是用户话题，先识别管理命令。
   if (message.chat?.id === adminId) {
-    await handleAdminMessage(message, env);
+    await handleAdminMessage(message, env, ctx);
     return;
   }
 
   // 只处理用户私聊。
   if (message.chat?.type !== "private") return;
+
+  // 记录用户侧原消息 ID，「清空用户」时一并删除（48 小时内可删）。
+  try {
+    await hotPut(env, `umsg:${message.chat.id}:${message.message_id}`,
+      "1", 3 * 24 * 3600);
+  } catch {}
 
   const userId = String(message.from.id);
 
@@ -3792,7 +3972,7 @@ async function handleTopicCloseEvent(message, env) {
   return true;
 }
 
-async function handleAdminMessage(message, env) {
+async function handleAdminMessage(message, env, ctx) {
   if (await handleTopicCloseEvent(message, env)) return;
   const threadId = message.message_thread_id || null;
   const text = message.text || "";
@@ -3863,7 +4043,7 @@ async function handleAdminMessage(message, env) {
 
   // 关键修复：先处理管理命令，不再因 General 没有 topic_user 映射而直接 return。
   if (text.startsWith("/")) {
-    const handled = await handleAdminCommand(message, text, env);
+    const handled = await handleAdminCommand(message, text, env, ctx);
     if (handled) return;
   }
 
@@ -3896,7 +4076,7 @@ async function handleAdminMessage(message, env) {
   await linkMessages(env, adminChatId(env), message.message_id, Number(userId), copied?.message_id);
 }
 
-async function handleAdminCommand(message, text, env) {
+async function handleAdminCommand(message, text, env, ctx) {
   const chatId = adminChatId(env);
   const threadId = message.message_thread_id || null;
   const parts = text.trim().split(/\s+/);
@@ -3905,7 +4085,7 @@ async function handleAdminCommand(message, text, env) {
 
   const knownCommands = new Set([
     "/start", "/help", "/ping", "/stats", "/setmenu",
-    "/ban", "/unban", "/banned",
+    "/ban", "/unban", "/banned", "/del", "/clear", "/ban_clear",
     "/whitelist", "/whitelist_add", "/whitelist_del",
     "/silent_ban_on", "/silent_ban_off", "/antispam", "/welcome",
     "/addword", "/delword", "/words",
@@ -3920,7 +4100,7 @@ async function handleAdminCommand(message, text, env) {
     // General 中有些客户端会传入 thread_id；有值就回复到原话题，没有则发到群主聊天区。
     if (threadId) body.message_thread_id = threadId;
     if (replyMarkup) body.reply_markup = replyMarkup;
-    await tg("sendMessage", body, env);
+    return tg("sendMessage", body, env);
   };
 
   // 仅允许管理群创建者或管理员使用管理命令。
@@ -4046,6 +4226,102 @@ async function handleAdminCommand(message, text, env) {
       .map(([k, v]) => `${k.padEnd(4, "　")} │ ${v}`)
       .join("\n");
     await reply(`📊 统计与设置\n<pre>${table}</pre>`, null, "HTML");
+    return true;
+  }
+
+  if (command === "/del") {
+    const replied = message.reply_to_message;
+    if (!replied?.message_id) {
+      await reply("回复你发错的那条消息，再发 /del，即可删除用户那边收到的那条。");
+      return true;
+    }
+    const target = await resolveReplyTarget(env, chatId, replied.message_id);
+    if (!target || Number(target.c) <= 0) {
+      await reply("这条消息没有对应的用户侧副本（资料卡、机器人消息或超过 3 天的旧消息删不了）。");
+      return true;
+    }
+    let deleted = true;
+    try {
+      await tg("deleteMessage", {
+        chat_id: Number(target.c), message_id: Number(target.m)
+      }, env);
+    } catch (e) {
+      deleted = false;
+      console.error("/del delete user copy failed:", e?.message || String(e));
+    }
+    // 话题里原消息与 /del 指令一并清掉，保持话题干净。
+    for (const mid of [replied.message_id, message.message_id]) {
+      try {
+        await tg("deleteMessage", { chat_id: chatId, message_id: mid }, env);
+      } catch {}
+    }
+    if (!deleted) {
+      await reply("用户那边那条没删掉（可能超过 48 小时），话题里的已清除。");
+    }
+    return true;
+  }
+
+  if (command === "/clear") {
+    let targetId = null;
+    if (arg) {
+      targetId = await resolveUserId(arg, env);
+      if (!targetId) {
+        await reply(`无法找到用户：${arg}\n请检查用户名或改用数字 ID。`);
+        return true;
+      }
+    } else if (topicUserId) {
+      targetId = String(topicUserId);
+    } else {
+      await reply("请在用户话题里发送 /clear，或用 /clear 用户ID / @用户名。");
+      return true;
+    }
+    const progress = await reply(`🧹 正在清空用户 ${targetId} 侧能删的消息…`);
+    // 提示消息 3 秒后自动清除，不留在话题里。
+    if (progress?.message_id && ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil((async () => {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        try {
+          await tg("deleteMessage", {
+            chat_id: chatId, message_id: progress.message_id
+          }, env);
+        } catch {}
+      })());
+    }
+    const count = await clearUserMessages(targetId, env);
+    await reply(`✅ 已清空用户 ${targetId} 侧能删的消息（尝试 ${count} 条，48 小时外的删不了）。`);
+    return true;
+  }
+
+  if (command === "/ban_clear") {
+    let targetId = null;
+    if (arg) {
+      targetId = await resolveUserId(arg, env);
+      if (!targetId) {
+        await reply(`无法找到用户：${arg}\n请检查用户名或改用数字 ID。`);
+        return true;
+      }
+    } else if (topicUserId) {
+      targetId = String(topicUserId);
+    } else {
+      await reply("请在用户话题里发送 /ban_clear，或用 /ban_clear 用户ID / @用户名。");
+      return true;
+    }
+    await banUser(targetId, {
+      reason: "管理员手动封禁（封禁并清空）", text: "", source: "manual"
+    }, env);
+    const progress = await reply(`🧹 已封禁用户 ${targetId}，正在清空其侧能删的消息…`);
+    if (progress?.message_id && ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil((async () => {
+        await new Promise(resolve => setTimeout(resolve, 3000));
+        try {
+          await tg("deleteMessage", {
+            chat_id: chatId, message_id: progress.message_id
+          }, env);
+        } catch {}
+      })());
+    }
+    const count = await clearUserMessages(targetId, env);
+    await reply(`🚫 已封禁并清空用户 ${targetId}（尝试 ${count} 条，48 小时外的删不了）。`);
     return true;
   }
 

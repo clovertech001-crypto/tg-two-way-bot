@@ -17,7 +17,7 @@ No server needed; the Cloudflare free plan is enough.
 - **Reply / quote**: when an admin swipes right on a user's message in a topic and replies, the user sees it as a reply quoting their original message, and vice versa.
 - **Edit sync**: when a user or admin edits a sent message, the copy on the other side is updated too (text, media captions, and media replacement all work).
 - **Reaction sync**: when an admin reacts to a user's message in the topic, the same reaction appears on the original message on the user's side, and vice versa; removing a reaction syncs too (reactions show as coming from the bot — a Telegram Bot API limitation).
-- **User profile button**: the first info card in each topic has a "👤 View user profile" button that opens the user's profile by ID — it works even if they haven't set a @username.
+- **Info card buttons**: the first info card in each topic has four buttons — Add to whitelist / User profile / Ban user / Clear user. The profile button opens the user's profile by ID, even without a @username; Clear user first turns into Confirm/Cancel to prevent misclicks. Old cards upgrade to the four buttons when that user next messages.
 - **Profile update alerts**: when a user changes their display name or username, the topic gets an update card and the topic name is updated to match.
 - **Topic self-healing**: if an admin deletes a user's topic, the bot automatically recreates it when that user messages again and keeps forwarding — no messages are lost and none leak into General (before forwarding, the bot invisibly probes the topic via its info-card button and recreates it immediately if gone).
 - **Info card fault tolerance**: if sending the info card fails when a topic is created, it retries (up to 3 times, then a minimal card) and never blocks message forwarding; if the user set the "forwarded messages" privacy to nobody, Telegram rejects the profile button (`BUTTON_USER_PRIVACY_RESTRICTED`) and the card is sent without the button instead. A topic missing its card gets one re-sent before forwarding to restore the liveness probe, so deleting a topic never leaks messages into General. Held messages replayed after verification are processed one by one, so one failure doesn't affect the rest.
@@ -33,6 +33,7 @@ No server needed; the Cloudflare free plan is enough.
 - **Tiered command menu**: regular users only see `/start` in the bot; the admin command menu is only visible to admins of the admin group. Admin commands sent in private chat are intercepted and never forwarded as messages. A user sending `/help` is silently dropped.
 - **Menu auto-sync**: after a deploy that changes the command menu, the Worker re-registers the menu automatically on its next cold start — no need to run `/setmenu` manually.
 - **Whitelist**: `/whitelist` pages through the list, `/whitelist_add <ID or @username>` adds and `/whitelist_del <ID or @username>` removes (inside a user topic, no argument means that topic's user). Whitelisted users are fully exempt: anti-spam platform checks, human verification, blocked words and spam mute all skip them, and adding also lifts any existing ban. The whitelist is manual only — `/unban` and approved appeals do not add anyone automatically.
+- **Recall & clear**: reply to a message you sent by mistake in the topic and send `/del` to delete it on both sides. `/clear` deletes every deletable message in that user's chat (sent by the bot and by the user); `/ban_clear` bans and clears. Send them bare in a topic, or with an ID / @username. Only messages from the last 48 hours can be deleted — Telegram won't let bots delete older ones.
 - **Stats**: `/stats` shows a two-column monospace "Stats & Settings" table with eight items — registered users, banned users, whitelist, blocked words, keyword filter, silent ban, anti-spam (current level and active platforms), spam mute. Spam mute shows its rule when enabled; disabled items just show "off".
 
 ## Architecture
@@ -174,6 +175,9 @@ Three things to know after upgrading:
 | `/ping` | Check the bot is running |
 | `/ban` | Ban a user: send it in a topic to ban that topic's user; in the main group, include an ID or @username, e.g. `/ban 123456789` |
 | `/unban` | Unban a user (same usage as `/ban`) |
+| `/del` | Reply to a message you sent by mistake and send `/del` to delete it on both sides (within 48 hours) |
+| `/clear` | Delete every deletable message in that user's chat (bare in a topic, or with ID / @username; within 48 hours) |
+| `/ban_clear` | Ban and clear that user's messages (same usage as `/clear`) |
 | `/banned` | Ban list (20 per page, with paging buttons); `/banned <ID or @username>` shows ban time, reason and original message (spoiler-masked) |
 | `/whitelist` | Whitelist (20 per page, with paging buttons); whitelisted users are fully exempt from anti-spam checks, verification, blocked words and spam mute |
 | `/whitelist_add <ID or @username>` | Add to the whitelist (also lifts any existing ban; no argument in a topic = that topic's user) |
