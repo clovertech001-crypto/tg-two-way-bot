@@ -3497,9 +3497,15 @@ async function processUserMessage(message, env, opts = {}) {
 
   const saved = await saveProfile(message.from, env, state);
   const text = message.text || message.caption || "";
+  // 转发/引用带进来的内容也扫：引用块文字、外部回复引用文字。
+  const quotedText = [
+    message.quote?.text,
+    message.external_reply?.quote?.text
+  ].filter(Boolean).join("\n");
+  const scanText = quotedText ? `${text}\n${quotedText}` : text;
   // 白名单全部豁免：屏蔽词不检测、刷屏不计数。
   const whitelisted = await isWhitelisted(userId, env, state);
-  const blocked = whitelisted ? null : await containsBlockedWord(text, env);
+  const blocked = whitelisted ? null : await containsBlockedWord(scanText, env);
 
   // 过滤开启时命中屏蔽词即封禁，先于建话题处理：
   // 静默封禁开启时不建话题、不发新用户卡、两边都不提醒，
@@ -3507,7 +3513,7 @@ async function processUserMessage(message, env, opts = {}) {
   if (blocked) {
     await banUser(userId, {
       reason: `命中屏蔽词「${blocked}」`,
-      text,
+      text: scanText,
       source: "autoban"
     }, env, state);
     if (await getSilentBanEnabled(env)) return;
