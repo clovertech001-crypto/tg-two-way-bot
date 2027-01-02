@@ -3091,7 +3091,7 @@ async function handleCallbackQuery(query, env, ctx) {
     }
     if (action === "clearok") {
       const count = await clearUserMessages(targetId, env);
-      await answer(`已清空 ${count} 条（48 小时外的删不了）。`);
+      await answer(`已清空（48 小时外的删不了）。`);
       if (messageId) {
         try {
           await tg("editMessageReplyMarkup", {
@@ -4312,7 +4312,7 @@ async function handleAdminCommand(message, text, env, ctx) {
       })());
     }
     const count = await clearUserMessages(targetId, env);
-    await reply(`✅ 已清空用户 ${targetId} 侧能删的消息（尝试 ${count} 条，48 小时外的删不了）。`);
+    await reply(`✅ 已清空用户 ${targetId} 侧能删的消息（48 小时外的删不了）。`);
     return true;
   }
 
@@ -4345,7 +4345,7 @@ async function handleAdminCommand(message, text, env, ctx) {
       })());
     }
     const count = await clearUserMessages(targetId, env);
-    await reply(`🚫 已封禁并清空用户 ${targetId}（尝试 ${count} 条，48 小时外的删不了）。`);
+    await reply(`🚫 已封禁并清空用户 ${targetId}（48 小时外的删不了）。`);
     return true;
   }
 
