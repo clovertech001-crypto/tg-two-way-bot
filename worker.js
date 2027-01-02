@@ -3672,6 +3672,30 @@ async function processUserMessage(message, env, opts = {}) {
     }
   } catch {}
 
+  // 老用户资料卡一次性升级四按钮：锚点是带按钮资料卡的，探活编辑
+  // 已顺带换成四按钮；锚点是无按钮卡/转发副本的，补发一张四按钮
+  // 资料卡并换作锚点。card4 标记保证每个用户只补一次。
+  try {
+    if (!(await hotGet(env, `card4:${userId}`))) {
+      const anchor = await env.BOT_DATA.get(`topic_card:${threadId}`);
+      if (!anchor || String(anchor).endsWith(":nobutton")) {
+        const info = [
+          "📩 新用户会话",
+          `昵称：${displayName(message.from)}`,
+          `用户名：${usernameText(message.from)}`,
+          `用户 ID：${userId}`,
+          "",
+          "直接在本话题内回复，即可发送给用户。",
+          "管理命令也可在本话题或 General 中使用。"
+        ].join("\n");
+        await sendTopicInfoCard(userId, info, env, threadId);
+      }
+      await hotPut(env, `card4:${userId}`, "1", null);
+    }
+  } catch (e) {
+    console.error("card4 upgrade failed:", e?.message || String(e));
+  }
+
   // 宽松档单平台标记提醒（只提醒不封禁），发一次就清标记。
   // 标记随 loadUserState 一次查回，不再每条消息单独读。
   const warnRaw = state && state.aswarnRaw !== undefined
